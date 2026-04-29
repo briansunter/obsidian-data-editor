@@ -1,3 +1,5 @@
+import { useEffect, useRef, type ReactNode } from "react";
+import { setIcon } from "obsidian";
 import type { ViewMode } from "../settings";
 
 interface ToolbarProps {
@@ -26,6 +28,55 @@ interface ToolbarProps {
 	onSaveNow: () => void;
 }
 
+interface ToolbarButtonProps {
+	icon: string;
+	label?: string;
+	title?: string;
+	disabled?: boolean;
+	onClick: () => void;
+	className?: string;
+}
+
+function ToolbarButton({ icon, label, title, disabled, onClick, className }: ToolbarButtonProps) {
+	const iconRef = useRef<HTMLSpanElement | null>(null);
+	useEffect(() => {
+		const el = iconRef.current;
+		if (!el) return;
+		el.innerHTML = "";
+		setIcon(el as unknown as HTMLElement, icon);
+	}, [icon]);
+	return (
+		<button
+			type="button"
+			onClick={onClick}
+			disabled={disabled}
+			className={className}
+			title={title ?? label}
+			aria-label={title ?? label}
+		>
+			<span ref={iconRef} aria-hidden="true" />
+			{label && <span>{label}</span>}
+		</button>
+	);
+}
+
+interface IconAdornmentProps {
+	icon: string;
+	className?: string;
+	children?: ReactNode;
+}
+
+function IconAdornment({ icon, className }: IconAdornmentProps) {
+	const ref = useRef<HTMLSpanElement | null>(null);
+	useEffect(() => {
+		const el = ref.current;
+		if (!el) return;
+		el.innerHTML = "";
+		setIcon(el as unknown as HTMLElement, icon);
+	}, [icon]);
+	return <span ref={ref} className={className} aria-hidden="true" />;
+}
+
 export default function Toolbar(props: ToolbarProps) {
 	const {
 		mode,
@@ -52,6 +103,13 @@ export default function Toolbar(props: ToolbarProps) {
 		onRedo,
 		onSaveNow,
 	} = props;
+
+	const statusDotClass = !parseOk
+		? "data-editor-status-dot-error"
+		: dirty
+			? "data-editor-status-dot-dirty"
+			: "data-editor-status-dot-saved";
+	const statusText = !parseOk ? "parse error" : dirty ? "unsaved" : "saved";
 
 	return (
 		<div className="data-editor-toolbar">
@@ -83,39 +141,48 @@ export default function Toolbar(props: ToolbarProps) {
 						Split
 					</button>
 				</div>
-				<div className="data-editor-toolbar-status">
-					{formatLabel} · {dirty ? "unsaved" : "saved"}
-					{!parseOk && " · parse error"}
+				<span className="data-editor-toolbar-sep" aria-hidden="true" />
+				<div className="data-editor-toolbar-status" title={`${formatLabel} · ${statusText}`}>
+					<span className={`data-editor-status-dot ${statusDotClass}`} aria-hidden="true" />
+					<span>{formatLabel}</span>
+					<span>·</span>
+					<span>{statusText}</span>
 				</div>
 				{documentCount > 1 && (
-					<div className="data-editor-doc-tabs" role="group" aria-label="YAML documents">
-						{Array.from({ length: documentCount }, (_, i) => (
-							<button
-								key={i}
-								type="button"
-								className={i === activeDocIndex ? "is-active" : ""}
-								onClick={() => onActiveDocChange(i)}
-							>
-								Doc {i + 1}
-							</button>
-						))}
-					</div>
+					<>
+						<span className="data-editor-toolbar-sep" aria-hidden="true" />
+						<div className="data-editor-doc-tabs" role="group" aria-label="YAML documents">
+							{Array.from({ length: documentCount }, (_, i) => (
+								<button
+									key={i}
+									type="button"
+									className={i === activeDocIndex ? "is-active" : ""}
+									onClick={() => onActiveDocChange(i)}
+								>
+									Doc {i + 1}
+								</button>
+							))}
+						</div>
+					</>
 				)}
 			</div>
 			<div className="data-editor-toolbar-search">
-				<input
-					type="search"
-					placeholder="Search keys, values, paths"
-					value={searchQuery}
-					onChange={(e) => onSearchChange(e.target.value)}
-					onKeyDown={(e) => {
-						if (e.key === "Enter") {
-							e.preventDefault();
-							if (e.shiftKey) onSearchPrev();
-							else onSearchNext();
-						}
-					}}
-				/>
+				<div className="data-editor-search-wrapper">
+					<IconAdornment icon="search" className="data-editor-search-icon" />
+					<input
+						type="search"
+						placeholder="Search keys, values, paths"
+						value={searchQuery}
+						onChange={(e) => onSearchChange(e.target.value)}
+						onKeyDown={(e) => {
+							if (e.key === "Enter") {
+								e.preventDefault();
+								if (e.shiftKey) onSearchPrev();
+								else onSearchNext();
+							}
+						}}
+					/>
+				</div>
 				{searchQuery !== "" && (
 					<span className="data-editor-search-count">
 						{searchCount === 0 ? "0" : `${searchIndex + 1} of ${searchCount}`}
@@ -123,21 +190,28 @@ export default function Toolbar(props: ToolbarProps) {
 				)}
 			</div>
 			<div className="data-editor-toolbar-actions">
-				<button type="button" onClick={onExpandAll} disabled={!canTree}>
-					Expand all
-				</button>
-				<button type="button" onClick={onCollapseAll} disabled={!canTree}>
-					Collapse all
-				</button>
-				<button type="button" onClick={onUndo} disabled={!canUndo}>
-					Undo
-				</button>
-				<button type="button" onClick={onRedo} disabled={!canRedo}>
-					Redo
-				</button>
-				<button type="button" onClick={onSaveNow} disabled={!dirty || !canSave}>
-					Save now
-				</button>
+				<ToolbarButton
+					icon="chevrons-down"
+					label="Expand all"
+					onClick={onExpandAll}
+					disabled={!canTree}
+				/>
+				<ToolbarButton
+					icon="chevrons-up"
+					label="Collapse all"
+					onClick={onCollapseAll}
+					disabled={!canTree}
+				/>
+				<span className="data-editor-toolbar-sep" aria-hidden="true" />
+				<ToolbarButton icon="undo-2" label="Undo" onClick={onUndo} disabled={!canUndo} />
+				<ToolbarButton icon="redo-2" label="Redo" onClick={onRedo} disabled={!canRedo} />
+				<span className="data-editor-toolbar-sep" aria-hidden="true" />
+				<ToolbarButton
+					icon="save"
+					label="Save now"
+					onClick={onSaveNow}
+					disabled={!dirty || !canSave}
+				/>
 			</div>
 		</div>
 	);

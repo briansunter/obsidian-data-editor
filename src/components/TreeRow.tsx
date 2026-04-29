@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from "react";
+import { setIcon } from "obsidian";
 import type { TreeNode } from "../model/tree";
 import type { StructuredValueType } from "../model/operations";
 import type { NodeDiagnostic } from "../model/diagnostics";
@@ -35,6 +36,58 @@ interface TreeRowProps {
 
 const CONVERT_TYPES: StructuredValueType[] = ["string", "number", "boolean", "null", "object", "array"];
 
+interface IconButtonProps {
+	icon: string;
+	title: string;
+	onClick: (e: ReactMouseEvent) => void;
+	disabled?: boolean;
+	className?: string;
+	variant?: "default" | "danger";
+	active?: boolean;
+}
+
+function IconButton({ icon, title, onClick, disabled, className, variant, active }: IconButtonProps) {
+	const ref = useRef<HTMLButtonElement | null>(null);
+	useEffect(() => {
+		const el = ref.current;
+		if (!el) return;
+		el.innerHTML = "";
+		setIcon(el, icon);
+	}, [icon]);
+	const cls = [className, variant === "danger" ? "is-danger" : null, active ? "is-active" : null]
+		.filter(Boolean)
+		.join(" ");
+	return (
+		<button
+			ref={ref}
+			type="button"
+			title={title}
+			aria-label={title}
+			onClick={onClick}
+			disabled={disabled}
+			className={cls || undefined}
+			tabIndex={-1}
+		/>
+	);
+}
+
+interface IconSpanProps {
+	icon: string;
+	className?: string;
+	title?: string;
+}
+
+function IconSpan({ icon, className, title }: IconSpanProps) {
+	const ref = useRef<HTMLSpanElement | null>(null);
+	useEffect(() => {
+		const el = ref.current;
+		if (!el) return;
+		el.innerHTML = "";
+		setIcon(el as unknown as HTMLElement, icon);
+	}, [icon]);
+	return <span ref={ref} className={className} title={title} aria-hidden="true" />;
+}
+
 export default function TreeRow(props: TreeRowProps) {
 	const {
 		node,
@@ -65,6 +118,11 @@ export default function TreeRow(props: TreeRowProps) {
 
 	const indent = node.depth * 16 + 4;
 	const editable = node.kind === "scalar";
+	const isScalarValueType =
+		node.valueType === "string" ||
+		node.valueType === "number" ||
+		node.valueType === "boolean" ||
+		node.valueType === "null";
 
 	const hasError = diagnostics.some((d) => d.severity === "error");
 	const hasWarning = diagnostics.some((d) => d.severity === "warning");
@@ -79,10 +137,16 @@ export default function TreeRow(props: TreeRowProps) {
 		.join(" ");
 
 	const ariaExpanded = node.expandable && node.childCount > 0 ? expanded : undefined;
+	const rowStyle: CSSProperties = {
+		paddingLeft: indent,
+		// CSS variable consumed by .data-editor-row::before for indentation guides
+		["--data-editor-indent" as keyof CSSProperties as string]: `${indent}px`,
+	} as CSSProperties;
+
 	return (
 		<div
 			className={className}
-			style={{ paddingLeft: indent }}
+			style={rowStyle}
 			onClick={onSelect}
 			role="treeitem"
 			aria-level={node.depth + 1}
@@ -90,19 +154,14 @@ export default function TreeRow(props: TreeRowProps) {
 			aria-expanded={ariaExpanded}
 			tabIndex={selected ? 0 : -1}
 		>
-			<button
-				type="button"
-				className="data-editor-disclosure"
-				disabled={!node.expandable || node.childCount === 0}
-				onClick={(e) => {
+			<DisclosureButton
+				expandable={node.expandable && node.childCount > 0}
+				expanded={expanded}
+				onToggle={(e) => {
 					e.stopPropagation();
 					onToggleExpand();
 				}}
-				aria-label={expanded ? "Collapse" : "Expand"}
-				tabIndex={-1}
-			>
-				{node.expandable && node.childCount > 0 ? (expanded ? "▾" : "▸") : ""}
-			</button>
+			/>
 
 			<span className="data-editor-key">
 				{editingKey && node.key !== null ? (
@@ -144,17 +203,16 @@ export default function TreeRow(props: TreeRowProps) {
 				)}
 			</span>
 
-			<span className="data-editor-type">{node.valueType}</span>
+			<span className={`data-editor-type data-editor-type-${node.valueType}`}>{node.valueType}</span>
 
 			{diagnostics.length > 0 && (
-				<span
+				<IconSpan
+					icon={hasError ? "alert-circle" : "alert-triangle"}
 					className={`data-editor-diagnostic-marker data-editor-diagnostic-marker-${
 						hasError ? "error" : "warning"
 					}`}
 					title={diagnostics.map((d) => d.message).join("\n")}
-				>
-					{hasError ? "⨯" : "!"}
-				</span>
+				/>
 			)}
 
 			{node.metadata && (
@@ -185,7 +243,7 @@ export default function TreeRow(props: TreeRowProps) {
 				</span>
 			)}
 
-			<span className="data-editor-value">
+			<span className={`data-editor-value${isScalarValueType ? ` data-editor-value-${node.valueType}` : ""}`}>
 				{editingValue && editable ? (
 					<ScalarEditor
 						valueType={node.valueType}
@@ -212,17 +270,14 @@ export default function TreeRow(props: TreeRowProps) {
 
 			<span className="data-editor-row-actions" onClick={(e) => e.stopPropagation()}>
 				{node.expandable && (
-					<button type="button" title="Add child" onClick={onAddChild}>
-						+
-					</button>
+					<IconButton icon="plus" title="Add child" onClick={onAddChild} />
 				)}
-				<button
-					type="button"
+				<IconButton
+					icon="repeat-2"
 					title="Convert type"
+					active={showConvert}
 					onClick={() => setShowConvert((v) => !v)}
-				>
-					⇋
-				</button>
+				/>
 				{showConvert && (
 					<span className="data-editor-convert-menu">
 						{CONVERT_TYPES.map((t) => (
@@ -241,24 +296,41 @@ export default function TreeRow(props: TreeRowProps) {
 				)}
 				{node.depth > 0 && (
 					<>
-						<button type="button" title="Duplicate" onClick={onDuplicate}>
-							⎘
-						</button>
-						<button type="button" title="Move up" onClick={onMoveUp}>
-							↑
-						</button>
-						<button type="button" title="Move down" onClick={onMoveDown}>
-							↓
-						</button>
-						<button type="button" title="Delete" onClick={onDelete}>
-							✕
-						</button>
+						<IconButton icon="copy" title="Duplicate" onClick={onDuplicate} />
+						<IconButton icon="arrow-up" title="Move up" onClick={onMoveUp} />
+						<IconButton icon="arrow-down" title="Move down" onClick={onMoveDown} />
+						<IconButton icon="trash-2" title="Delete" variant="danger" onClick={onDelete} />
 					</>
 				)}
-				<button type="button" title="Copy path" onClick={onCopyPath}>
-					⧉
-				</button>
+				<IconButton icon="link" title="Copy path" onClick={onCopyPath} />
 			</span>
 		</div>
+	);
+}
+
+interface DisclosureButtonProps {
+	expandable: boolean;
+	expanded: boolean;
+	onToggle: (e: ReactMouseEvent) => void;
+}
+
+function DisclosureButton({ expandable, expanded, onToggle }: DisclosureButtonProps) {
+	const ref = useRef<HTMLButtonElement | null>(null);
+	useEffect(() => {
+		const el = ref.current;
+		if (!el) return;
+		el.innerHTML = "";
+		if (expandable) setIcon(el, expanded ? "chevron-down" : "chevron-right");
+	}, [expandable, expanded]);
+	return (
+		<button
+			ref={ref}
+			type="button"
+			className="data-editor-disclosure"
+			disabled={!expandable}
+			onClick={onToggle}
+			aria-label={expanded ? "Collapse" : "Expand"}
+			tabIndex={-1}
+		/>
 	);
 }

@@ -6,6 +6,8 @@ The plugin registers a custom file view for `.json`, `.yaml`, and `.yml` files. 
 
 YAML files keep their comments, anchors, aliases, tags, and multi-document structure across edits whenever the operation supports preservation. Schema validation can be enabled per file glob from the settings tab; schemas are loaded from inside the vault. No network requests are made.
 
+![Data Editor split mode showing a JSON schema in tree view alongside the source editor](docs/screenshots/tree-source-split.png)
+
 ## Features
 
 ### Tree mode
