@@ -1,90 +1,71 @@
-# Obsidian Sample Plugin
+# Obsidian Data Editor
 
-This is a sample plugin for Obsidian (https://obsidian.md).
+Edit JSON and YAML files inside Obsidian with a visual tree editor.
 
-This project uses TypeScript to provide type checking and documentation.
-The repo depends on the latest plugin API (obsidian.d.ts) in TypeScript Definition format, which contains TSDoc comments describing what it does.
+The plugin registers a custom file view for `.json`, `.yaml`, and `.yml` files. Documents are parsed into a collapsible tree where you can browse nested data, edit scalar values inline, add or remove keys and items, search by key/value/path, and copy paths. A CodeMirror-backed source mode and a side-by-side split mode are always available, so unusual constructs are never trapped behind the GUI.
 
-This sample plugin demonstrates some of the basic functionality the plugin API can do.
-- Adds a ribbon icon, which shows a Notice when clicked.
-- Adds a command "Open modal (simple)" which opens a Modal.
-- Adds a plugin setting tab to the settings page.
-- Registers a global click event and output 'click' to the console.
-- Registers a global interval which logs 'setInterval' to the console.
+YAML files keep their comments, anchors, aliases, tags, and multi-document structure across edits whenever the operation supports preservation. Schema validation can be enabled per file glob from the settings tab; schemas are loaded from inside the vault. No network requests are made.
 
-## First time developing plugins?
+## Features
 
-Quick starting guide for new plugin devs:
+### Tree mode
+- Collapsible tree of nested objects, arrays, mappings, and sequences
+- Inline edit for scalar values (string, number, boolean, null) with type-aware inputs; editing a `null` cell auto-detects the typed value's type
+- Inline rename of object keys
+- Add property / add item (insert-before / insert-after exist at the adapter level but are not yet exposed in the UI)
+- Delete, duplicate, move up/down within a parent
+- Type conversion (string ↔ number ↔ boolean ↔ null ↔ object ↔ array) with a confirm prompt for lossy YAML changes
+- Keyboard navigation (arrow keys to move, Enter to expand/collapse the selected container, double-click to edit a scalar) with ARIA tree semantics
+- Search keys, values, and paths with auto-expansion of ancestors
+- Copy node path as JSON Pointer
+- Undo / redo across tree edits
+- Empty-document landing card with one-click "Object / Array / String / Number / true / false / null" root creation
 
-- Check if [someone already developed a plugin for what you want](https://obsidian.md/plugins)! There might be an existing plugin similar enough that you can partner up with.
-- Make a copy of this repo as a template with the "Use this template" button (login to GitHub if you don't see it).
-- Clone your repo to a local development folder. For convenience, you can place this folder in your `.obsidian/plugins/your-plugin-name` folder.
-- Install NodeJS, then run `npm i` in the command line under your repo folder.
-- Run `npm run dev` to compile your plugin from `main.ts` to `main.js`.
-- Make changes to `main.ts` (or create new `.ts` files). Those changes should be automatically compiled into `main.js`.
-- Reload Obsidian to load the new version of your plugin.
-- Enable plugin in settings window.
-- For updates to the Obsidian API run `npm update` in the command line under your repo folder.
+### YAML
+- Comments, anchors, aliases, and tags shown as metadata badges on each row
+- Operations preserve comments and anchors when the underlying yaml AST supports it; potentially-lossy edits prompt for confirmation (toggleable in settings)
+- Multi-document files exposed as switchable document tabs; all documents are saved together so unedited documents are never dropped
 
-## Releasing new releases
+### Source / split mode
+- CodeMirror 6 source editor with JSON / YAML syntax highlighting, bracket matching, fold gutters, and line numbers
+- Split mode shows the tree and source side by side
 
-- Update your `manifest.json` with your new version number, such as `1.0.1`, and the minimum Obsidian version required for your latest release.
-- Update your `versions.json` file with `"new-plugin-version": "minimum-obsidian-version"` so older versions of Obsidian can download an older version of your plugin that's compatible.
-- Create new GitHub release using your new version number as the "Tag version". Use the exact version number, don't include a prefix `v`. See here for an example: https://github.com/obsidianmd/obsidian-sample-plugin/releases
-- Upload the files `manifest.json`, `main.js`, `styles.css` as binary attachments. Note: The manifest.json file must be in two places, first the root path of your repository and also in the release.
-- Publish the release.
+### Validation
+- JSON Schema validation via AJV (draft-07 by default)
+- Schemas mapped to file globs in the settings tab (`pattern => path/to/schema.json`); patterns use `*` (any chars except `/`) and `**` (any chars)
+- Diagnostics surface inline on the affected row, in a diagnostics panel below the tree, and in the status bar
+- Vault-local only — no schemas are fetched over the network
 
-> You can simplify the version bump process by running `npm version patch`, `npm version minor` or `npm version major` after updating `minAppVersion` manually in `manifest.json`.
-> The command will bump version in `manifest.json` and `package.json`, and add the entry for the new version to `versions.json`
+### File handling
+- Auto-save with configurable debounce (default 500 ms)
+- Manual `Save now` from the toolbar
+- Saving is blocked (both manual and auto) while the document has parse errors; override with the "Allow saving invalid source" advanced setting
 
-## Adding your plugin to the community plugin list
+## Settings
 
-- Check the [plugin guidelines](https://docs.obsidian.md/Plugins/Releasing/Plugin+guidelines).
-- Publish an initial version.
-- Make sure you have a `README.md` file in the root of your repo.
-- Make a pull request at https://github.com/obsidianmd/obsidian-releases to add your plugin.
+The settings tab exposes general (default mode, auto-save), JSON (indentation, sort keys on save, trailing newline), YAML (show anchors / aliases, confirm lossy operations), schema validation (enable, mapping table), and advanced (allow saving invalid source) sections.
 
-## How to use
+## Development
 
-- Clone this repo.
-- Make sure your NodeJS is at least v16 (`node --version`).
-- `npm i` or `yarn` to install dependencies.
-- `npm run dev` to start compilation in watch mode.
-
-## Manually installing the plugin
-
-- Copy over `main.js`, `styles.css`, `manifest.json` to your vault `VaultFolder/.obsidian/plugins/your-plugin-id/`.
-
-## Improve code quality with eslint
-- [ESLint](https://eslint.org/) is a tool that analyzes your code to quickly find problems. You can run ESLint against your plugin to find common bugs and ways to improve your code. 
-- This project already has eslint preconfigured, you can invoke a check by running`npm run lint`
-- Together with a custom eslint [plugin](https://github.com/obsidianmd/eslint-plugin) for Obsidan specific code guidelines.
-- A GitHub action is preconfigured to automatically lint every commit on all branches.
-
-## Funding URL
-
-You can include funding URLs where people who use your plugin can financially support it.
-
-The simple way is to set the `fundingUrl` field to your link in your `manifest.json` file:
-
-```json
-{
-    "fundingUrl": "https://buymeacoffee.com"
-}
+```bash
+bun install
+bun run dev         # watch build (writes main.js to repo root)
+bun run build       # type-check + production bundle
+bun run lint
+bun run smoke       # adapter contract smoke tests
 ```
 
-If you have multiple URLs, you can also do:
+The repo uses [Bun](https://bun.com) for installs, scripts, and the smoke harness. `bun install` resolves the CodeMirror peer-range conflict via the `overrides` block in `package.json`; if you have to fall back to npm, use `npm install --legacy-peer-deps`.
 
-```json
-{
-    "fundingUrl": {
-        "Buy Me a Coffee": "https://buymeacoffee.com",
-        "GitHub Sponsor": "https://github.com/sponsors",
-        "Patreon": "https://www.patreon.com/"
-    }
-}
+To iterate against a real vault, point the plugin at it once and then run the watch script:
+
+```bash
+echo "/path/to/vault/.obsidian/plugins/data-editor" > .dev-vault
+bun run dev:vault   # rebuilds on .ts changes and syncs main.js / manifest.json / styles.css
 ```
 
-## API Documentation
+`.dev-vault` is gitignored. The vault path can also be supplied via `OBSIDIAN_VAULT_PLUGIN_DIR=...` or as the first CLI arg. After a sync, reload the plugin in Obsidian (Settings → Community plugins → toggle Data Editor off / on, or press `Cmd+R` if Hot Reload is installed).
 
-See https://docs.obsidian.md
+## License
+
+0BSD
