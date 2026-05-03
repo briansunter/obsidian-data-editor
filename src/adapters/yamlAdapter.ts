@@ -117,7 +117,10 @@ export const yamlAdapter: DataDocumentAdapter = {
 
 	serialize(document: ParsedDocument, _options: SerializeOptions): SerializeResult {
 		const state = getState(document);
-		const parts = state.documents.map((doc) => doc.toString());
+		const parts = state.documents.map((doc) => {
+			forceBlockStyle(doc.contents as Node | null);
+			return doc.toString();
+		});
 		const text = parts.length > 1 ? parts.join("") : parts[0] ?? "";
 		return { text };
 	},
@@ -171,6 +174,23 @@ export const yamlAdapter: DataDocumentAdapter = {
 		}
 	},
 };
+
+function forceBlockStyle(node: Node | null | undefined): void {
+	if (!node) return;
+	if (isMap(node)) {
+		node.flow = false;
+		for (const item of node.items) {
+			forceBlockStyle(item.value as Node | null | undefined);
+		}
+		return;
+	}
+	if (isSeq(node)) {
+		node.flow = false;
+		for (const item of node.items) {
+			forceBlockStyle(item as Node | null | undefined);
+		}
+	}
+}
 
 function buildYamlTree(root: Node | null, expanded: Set<string>): TreeNode[] {
 	const rows: TreeNode[] = [];

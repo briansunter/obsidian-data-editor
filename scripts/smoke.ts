@@ -140,6 +140,50 @@ function expect(label: string, actual: unknown, expected: unknown): void {
 	console.log("ok yaml empty root → array serializes");
 }
 
+// YAML adapter: empty doc materialized with first key serializes as block YAML,
+// not a flow `{}` placeholder (regression for "saves as JSON not YAML")
+{
+	const r = yamlAdapter.parse("");
+	if (!r.ok || !r.document) throw new Error("empty yaml parse failed");
+
+	const rootPath: DataPath = { format: "yaml", segments: [] };
+	const setOp = yamlAdapter.applyOperation(r.document, {
+		type: "set-value",
+		path: rootPath,
+		value: { key: null },
+	});
+	if (!setOp.ok) {
+		console.error(`FAIL materialize root with first key: ${setOp.reason}`);
+		process.exit(1);
+	}
+	const ser = yamlAdapter.serialize(setOp.document, { jsonIndent: 2, jsonTrailingNewline: true });
+	if (ser.text.includes("{}") || ser.text.includes("{ ")) {
+		console.error(`FAIL materialized root contains flow-style: ${JSON.stringify(ser.text)}`);
+		process.exit(1);
+	}
+	if (!ser.text.includes("key:")) {
+		console.error(`FAIL materialized root missing key: ${JSON.stringify(ser.text)}`);
+		process.exit(1);
+	}
+	console.log("ok yaml deferred root materializes as block YAML");
+
+	const arrOp = yamlAdapter.applyOperation(r.document, {
+		type: "set-value",
+		path: rootPath,
+		value: [null],
+	});
+	const arrSer = yamlAdapter.serialize(arrOp.document, { jsonIndent: 2, jsonTrailingNewline: true });
+	if (arrSer.text.includes("[]") || arrSer.text.includes("[ ")) {
+		console.error(`FAIL materialized array root contains flow-style: ${JSON.stringify(arrSer.text)}`);
+		process.exit(1);
+	}
+	if (!arrSer.text.startsWith("-")) {
+		console.error(`FAIL materialized array root not block-style: ${JSON.stringify(arrSer.text)}`);
+		process.exit(1);
+	}
+	console.log("ok yaml deferred array root materializes as block YAML");
+}
+
 // JSON adapter: sort keys on format
 {
 	const r = jsonAdapter.parse('{"b":1,"a":{"d":4,"c":3}}');

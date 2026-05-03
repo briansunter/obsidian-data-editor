@@ -21,6 +21,7 @@ import TreePane from "../components/TreePane";
 import CodeMirrorSource from "../components/CodeMirrorSource";
 import DiagnosticsPanel from "../components/DiagnosticsPanel";
 import EmptyDocumentPlaceholder from "../components/EmptyDocumentPlaceholder";
+import PendingRootEditor from "../components/PendingRootEditor";
 import { copyText } from "../utils/clipboard";
 import {
 	buildSchemaRegistry,
@@ -156,6 +157,7 @@ export default function DataEditorApp({
 	const [undoStack, setUndoStack] = useState<string[]>([]);
 	const [redoStack, setRedoStack] = useState<string[]>([]);
 	const [lastError, setLastError] = useState<string | null>(null);
+	const [pendingRootType, setPendingRootType] = useState<"object" | "array" | null>(null);
 	const initializedExpanded = useRef(false);
 
 	const { scheduleSave, saveNow, cancel } = useAutoSave({
@@ -176,6 +178,7 @@ export default function DataEditorApp({
 		setRedoStack([]);
 		setLastError(null);
 		setActiveDocIndex(0);
+		setPendingRootType(null);
 		initializedExpanded.current = false;
 		cancel();
 	}, [initialSource, cancel]);
@@ -569,11 +572,42 @@ export default function DataEditorApp({
 		(document.value === null || document.value === undefined);
 
 	const handleCreateRoot = useCallback(
-		(_type: StructuredValueType, value: StructuredValue) => {
+		(type: StructuredValueType, value: StructuredValue) => {
+			// For YAML, defer materializing an empty root container — the yaml
+			// emitter writes empty maps/seqs as flow style (`{}` / `[]`), which
+			// reads as JSON. Track the chosen type and create the container with
+			// the user's first child instead.
+			if (format === "yaml") {
+				if (type === "object" && value !== null && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0) {
+					setPendingRootType("object");
+					return;
+				}
+				if (type === "array" && Array.isArray(value) && value.length === 0) {
+					setPendingRootType("array");
+					return;
+				}
+			}
 			dispatch({ type: "set-value", path: { format, segments: [] }, value });
 		},
 		[dispatch, format],
 	);
+
+	const handleMaterializeRoot = useCallback(
+		(firstKey?: string) => {
+			if (pendingRootType === "object") {
+				const k = firstKey && firstKey.length > 0 ? firstKey : "key";
+				dispatch({ type: "set-value", path: { format, segments: [] }, value: { [k]: null } });
+			} else if (pendingRootType === "array") {
+				dispatch({ type: "set-value", path: { format, segments: [] }, value: [null] });
+			}
+			setPendingRootType(null);
+		},
+		[pendingRootType, dispatch, format],
+	);
+
+	const handleCancelPendingRoot = useCallback(() => {
+		setPendingRootType(null);
+	}, []);
 
 	return (
 		<div className="data-editor-container">
@@ -611,9 +645,18 @@ export default function DataEditorApp({
 				onSaveNow={handleSaveNow}
 			/>
 			<div className={`data-editor-body data-editor-body-${mode}`}>
-				{(mode === "tree" || mode === "split") && canTree && isEmptyDocument && (
+				{(mode === "tree" || mode === "split") && canTree && isEmptyDocument && pendingRootType === null && (
 					<div className="data-editor-tree-wrapper">
 						<EmptyDocumentPlaceholder formatLabel={formatLabel} onCreate={handleCreateRoot} />
+					</div>
+				)}
+				{(mode === "tree" || mode === "split") && canTree && isEmptyDocument && pendingRootType !== null && (
+					<div className="data-editor-tree-wrapper">
+						<PendingRootEditor
+							rootType={pendingRootType}
+							onMaterialize={handleMaterializeRoot}
+							onCancel={handleCancelPendingRoot}
+						/>
 					</div>
 				)}
 				{(mode === "tree" || mode === "split") && canTree && !isEmptyDocument && (
