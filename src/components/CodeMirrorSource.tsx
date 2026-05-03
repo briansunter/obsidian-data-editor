@@ -1,36 +1,133 @@
 import { useEffect, useRef } from "react";
-import { EditorState } from "@codemirror/state";
+import { Compartment, EditorState } from "@codemirror/state";
 import {
 	EditorView,
-	keymap,
-	lineNumbers,
+	crosshairCursor,
+	dropCursor,
 	highlightActiveLine,
 	highlightActiveLineGutter,
+	keymap,
+	lineNumbers,
+	rectangularSelection,
 } from "@codemirror/view";
-import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import {
+	defaultKeymap,
+	history,
+	historyKeymap,
+	indentWithTab,
+} from "@codemirror/commands";
+import {
+	HighlightStyle,
 	bracketMatching,
 	defaultHighlightStyle,
 	foldGutter,
 	foldKeymap,
 	indentOnInput,
+	indentUnit,
 	syntaxHighlighting,
 } from "@codemirror/language";
+import {
+	autocompletion,
+	closeBrackets,
+	closeBracketsKeymap,
+	completionKeymap,
+} from "@codemirror/autocomplete";
+import {
+	highlightSelectionMatches,
+	search,
+	searchKeymap,
+} from "@codemirror/search";
+import { lintGutter, linter, type Diagnostic } from "@codemirror/lint";
+import { tags as t } from "@lezer/highlight";
 import { json } from "@codemirror/lang-json";
 import { yaml } from "@codemirror/lang-yaml";
 import type { DataFormat } from "../view/viewTypes";
+import type { NodeDiagnostic } from "../model/diagnostics";
 
 interface CodeMirrorSourceProps {
 	value: string;
 	format: DataFormat;
+	indentString: string;
+	lineWrapping: boolean;
+	diagnostics: NodeDiagnostic[];
 	onChange: (next: string) => void;
 }
 
-export default function CodeMirrorSource({ value, format, onChange }: CodeMirrorSourceProps) {
+// HighlightStyle bound to Obsidian theme variables so source-mode tokens
+// follow the user's theme. Lezer matches tags by exact identity, so
+// definition(propertyName) needs its own entry alongside propertyName.
+const obsidianHighlightStyle = HighlightStyle.define([
+	{ tag: t.propertyName, color: "var(--text-accent)" },
+	{ tag: t.definition(t.propertyName), color: "var(--text-accent)" },
+	{ tag: t.string, color: "var(--color-green)" },
+	{ tag: t.special(t.string), color: "var(--color-green)" },
+	{ tag: t.content, color: "var(--text-normal)" },
+	{ tag: t.number, color: "var(--color-blue)" },
+	{ tag: [t.bool, t.null, t.keyword], color: "var(--color-purple)" },
+	{ tag: t.lineComment, color: "var(--text-muted)", fontStyle: "italic" },
+	{ tag: t.labelName, color: "var(--color-orange)" },
+	{ tag: t.typeName, color: "var(--color-yellow)" },
+	{ tag: t.attributeValue, color: "var(--text-normal)" },
+	{
+		tag: [t.separator, t.punctuation, t.squareBracket, t.brace],
+		color: "var(--text-muted)",
+	},
+	{ tag: t.meta, color: "var(--text-faint)" },
+]);
+
+function locationToOffset(
+	loc: NodeDiagnostic["location"],
+	doc: EditorState["doc"],
+): number | undefined {
+	if (!loc) return undefined;
+	if (loc.offset !== undefined) {
+		return Math.max(0, Math.min(doc.length, loc.offset));
+	}
+	if (loc.line !== undefined) {
+		const ln = Math.max(1, Math.min(doc.lines, loc.line));
+		const lineStart = doc.line(ln).from;
+		const col = Math.max(0, (loc.column ?? 1) - 1);
+		return Math.max(0, Math.min(doc.length, lineStart + col));
+	}
+	return undefined;
+}
+
+function makeLinter(diagnostics: NodeDiagnostic[]) {
+	return linter((view) => {
+		const doc = view.state.doc;
+		const out: Diagnostic[] = [];
+		for (const d of diagnostics) {
+			const from = locationToOffset(d.location, doc);
+			if (from === undefined) continue;
+			const to = Math.min(doc.length, from + 1);
+			out.push({
+				from,
+				to,
+				severity: d.severity === "warning" ? "warning" : "error",
+				message: d.message,
+				source: d.source,
+			});
+		}
+		return out;
+	});
+}
+
+export default function CodeMirrorSource({
+	value,
+	format,
+	indentString,
+	lineWrapping,
+	diagnostics,
+	onChange,
+}: CodeMirrorSourceProps) {
 	const containerRef = useRef<HTMLDivElement>(null);
 	const viewRef = useRef<EditorView | null>(null);
 	const onChangeRef = useRef(onChange);
 	onChangeRef.current = onChange;
+
+	const indentCompartment = useRef(new Compartment());
+	const wrapCompartment = useRef(new Compartment());
+	const linterCompartment = useRef(new Compartment());
 
 	useEffect(() => {
 		const container = containerRef.current;
@@ -52,20 +149,70 @@ export default function CodeMirrorSource({ value, format, onChange }: CodeMirror
 					highlightActiveLine(),
 					history(),
 					foldGutter(),
+					dropCursor(),
+					EditorState.allowMultipleSelections.of(true),
+					rectangularSelection(),
+					crosshairCursor(),
 					indentOnInput(),
 					bracketMatching(),
+					closeBrackets(),
+					autocompletion(),
+					highlightSelectionMatches(),
+					search({ top: true }),
+					lintGutter(),
+					linterCompartment.current.of(makeLinter(diagnostics)),
+					indentCompartment.current.of(indentUnit.of(indentString)),
+					wrapCompartment.current.of(
+						lineWrapping ? EditorView.lineWrapping : [],
+					),
+					syntaxHighlighting(obsidianHighlightStyle),
 					syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
-					keymap.of([...defaultKeymap, ...historyKeymap, ...foldKeymap]),
+					keymap.of([
+						indentWithTab,
+						...closeBracketsKeymap,
+						...searchKeymap,
+						...completionKeymap,
+						...defaultKeymap,
+						...historyKeymap,
+						...foldKeymap,
+					]),
 					language,
 					updateListener,
 					EditorView.theme({
 						"&": { height: "100%", fontSize: "13px" },
 						".cm-scroller": { fontFamily: "var(--font-monospace)" },
-						".cm-content": { padding: "8px 0" },
+						".cm-content": { padding: "8px 0", caretColor: "var(--text-normal)" },
+						".cm-cursor, .cm-dropCursor": {
+							borderLeftColor: "var(--text-normal)",
+						},
 						".cm-gutters": {
 							backgroundColor: "var(--background-secondary)",
 							borderRight: "1px solid var(--background-modifier-border)",
 							color: "var(--text-muted)",
+						},
+						".cm-activeLine": {
+							backgroundColor:
+								"rgba(var(--interactive-accent-rgb, 62, 137, 255), 0.06)",
+						},
+						".cm-activeLineGutter": {
+							backgroundColor: "var(--background-modifier-hover)",
+							color: "var(--text-normal)",
+						},
+						".cm-foldPlaceholder": {
+							backgroundColor: "var(--background-modifier-border)",
+							color: "var(--text-muted)",
+							border: "none",
+							padding: "0 4px",
+							borderRadius: "3px",
+						},
+						"&.cm-focused .cm-selectionBackground, .cm-selectionBackground": {
+							backgroundColor:
+								"rgba(var(--interactive-accent-rgb, 62, 137, 255), 0.28)",
+						},
+						".cm-matchingBracket, &.cm-focused .cm-matchingBracket": {
+							backgroundColor:
+								"rgba(var(--interactive-accent-rgb, 62, 137, 255), 0.18)",
+							outline: "1px solid var(--interactive-accent)",
 						},
 					}),
 				],
@@ -87,6 +234,34 @@ export default function CodeMirrorSource({ value, format, onChange }: CodeMirror
 		if (current === value) return;
 		view.dispatch({ changes: { from: 0, to: current.length, insert: value } });
 	}, [value]);
+
+	useEffect(() => {
+		const view = viewRef.current;
+		if (!view) return;
+		view.dispatch({
+			effects: indentCompartment.current.reconfigure(
+				indentUnit.of(indentString),
+			),
+		});
+	}, [indentString]);
+
+	useEffect(() => {
+		const view = viewRef.current;
+		if (!view) return;
+		view.dispatch({
+			effects: wrapCompartment.current.reconfigure(
+				lineWrapping ? EditorView.lineWrapping : [],
+			),
+		});
+	}, [lineWrapping]);
+
+	useEffect(() => {
+		const view = viewRef.current;
+		if (!view) return;
+		view.dispatch({
+			effects: linterCompartment.current.reconfigure(makeLinter(diagnostics)),
+		});
+	}, [diagnostics]);
 
 	return <div ref={containerRef} className="data-editor-codemirror" />;
 }

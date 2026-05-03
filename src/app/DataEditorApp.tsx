@@ -493,6 +493,27 @@ export default function DataEditorApp({
 		if ((mode === "tree" || mode === "split") && !canTree) setMode("source");
 	}, [mode, canTree]);
 
+	const parserDiagnostics = useMemo<NodeDiagnostic[]>(
+		() => (parseResult?.diagnostics ?? []).filter((d) => d.source === "parser"),
+		[parseResult],
+	);
+
+	const editorIndent = useMemo(() => {
+		if (format !== "json") return "  ";
+		if (settings.jsonIndent === "tab") return "\t";
+		return " ".repeat(settings.jsonIndent);
+	}, [format, settings.jsonIndent]);
+
+	const handleFormat = useCallback(() => {
+		if (!adapter || !document) return;
+		const { text } = adapter.serialize(document, serializeOptions);
+		if (text === source) return;
+		setUndoStack((prev) => [...prev, source]);
+		setRedoStack([]);
+		setSource(text);
+		scheduleSave(text);
+	}, [adapter, document, serializeOptions, source, scheduleSave]);
+
 	const documentCount = parseResult?.document?.documentCount ?? 1;
 	useEffect(() => {
 		if (activeDocIndex >= documentCount) setActiveDocIndex(0);
@@ -643,6 +664,8 @@ export default function DataEditorApp({
 				onUndo={handleUndo}
 				onRedo={handleRedo}
 				onSaveNow={handleSaveNow}
+				onFormat={handleFormat}
+				canFormat={parseOk && document !== null}
 			/>
 			<div className={`data-editor-body data-editor-body-${mode}`}>
 				{(mode === "tree" || mode === "split") && canTree && isEmptyDocument && pendingRootType === null && (
@@ -691,7 +714,14 @@ export default function DataEditorApp({
 				)}
 				{(mode === "source" || mode === "split") && (
 					<div className="data-editor-source-wrapper">
-						<CodeMirrorSource value={source} format={format} onChange={handleSourceChange} />
+						<CodeMirrorSource
+							value={source}
+							format={format}
+							indentString={editorIndent}
+							lineWrapping={settings.sourceWrap}
+							diagnostics={parserDiagnostics}
+							onChange={handleSourceChange}
+						/>
 					</div>
 				)}
 			</div>

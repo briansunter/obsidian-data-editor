@@ -26,6 +26,8 @@ interface ToolbarProps {
 	onUndo: () => void;
 	onRedo: () => void;
 	onSaveNow: () => void;
+	onFormat: () => void;
+	canFormat: boolean;
 }
 
 interface ToolbarButtonProps {
@@ -102,6 +104,8 @@ export default function Toolbar(props: ToolbarProps) {
 		onUndo,
 		onRedo,
 		onSaveNow,
+		onFormat,
+		canFormat,
 	} = props;
 
 	const statusDotClass = !parseOk
@@ -206,6 +210,13 @@ export default function Toolbar(props: ToolbarProps) {
 				<ToolbarButton icon="undo-2" label="Undo" onClick={onUndo} disabled={!canUndo} />
 				<ToolbarButton icon="redo-2" label="Redo" onClick={onRedo} disabled={!canRedo} />
 				<span className="data-editor-toolbar-sep" aria-hidden="true" />
+				<ToolbarButton
+					icon="wand-2"
+					label="Format"
+					title="Reformat source"
+					onClick={onFormat}
+					disabled={!canFormat}
+				/>
 				<ToolbarButton
 					icon="save"
 					label="Save now"

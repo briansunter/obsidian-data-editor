@@ -21,7 +21,42 @@ import {
 	type StructuredValue,
 	type StructuredValueType,
 } from "../model/operations";
-import { createDiagnostic, type NodeDiagnostic } from "../model/diagnostics";
+import {
+	createDiagnostic,
+	type NodeDiagnostic,
+	type SourceLocation,
+} from "../model/diagnostics";
+
+function jsonErrorLocation(message: string, source: string): SourceLocation | undefined {
+	// V8 messages: "Unexpected token } in JSON at position 42 (line 3 column 5)"
+	// or older: "Unexpected token } in JSON at position 42"
+	const lineColMatch = message.match(/\(line\s+(\d+)\s+column\s+(\d+)\)/);
+	const offsetMatch = message.match(/(?:position|at offset)\s+(\d+)/i);
+	let line: number | undefined;
+	let column: number | undefined;
+	let offset: number | undefined;
+	if (lineColMatch) {
+		line = Number(lineColMatch[1]);
+		column = Number(lineColMatch[2]);
+	}
+	if (offsetMatch) offset = Number(offsetMatch[1]);
+	if (offset !== undefined && line === undefined) {
+		// Derive line/col from offset
+		let l = 1;
+		let lastNl = -1;
+		const limit = Math.min(offset, source.length);
+		for (let i = 0; i < limit; i++) {
+			if (source.charCodeAt(i) === 10) {
+				l += 1;
+				lastNl = i;
+			}
+		}
+		line = l;
+		column = offset - lastNl;
+	}
+	if (line === undefined && offset === undefined) return undefined;
+	return { line, column, offset };
+}
 
 type JsonContainerSegment = { type: "key"; key: string } | { type: "index"; index: number };
 
@@ -122,7 +157,12 @@ export const jsonAdapter: DataDocumentAdapter = {
 				ok: false,
 				document: null,
 				diagnostics: [
-					createDiagnostic({ severity: "error", source: "parser", message }),
+					createDiagnostic({
+						severity: "error",
+						source: "parser",
+						message,
+						location: jsonErrorLocation(message, source),
+					}),
 				],
 			};
 		}

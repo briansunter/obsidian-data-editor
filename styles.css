@@ -244,6 +244,98 @@ Data Editor plugin styles
 	background: var(--background-primary);
 }
 
+/* Search / autocomplete / lint panels — themed via Obsidian variables */
+
+.data-editor-codemirror .cm-panels {
+	background: var(--background-secondary);
+	color: var(--text-normal);
+	border-color: var(--background-modifier-border);
+}
+
+.data-editor-codemirror .cm-panel.cm-search {
+	padding: 6px 8px;
+	gap: 6px;
+}
+
+.data-editor-codemirror .cm-panel.cm-search input,
+.data-editor-codemirror .cm-panel.cm-search button,
+.data-editor-codemirror .cm-panel.cm-search label {
+	color: var(--text-normal);
+	font-size: 12px;
+}
+
+.data-editor-codemirror .cm-panel.cm-search input {
+	background: var(--background-primary);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 4px;
+	padding: 3px 6px;
+}
+
+.data-editor-codemirror .cm-panel.cm-search input:focus {
+	outline: none;
+	border-color: var(--interactive-accent);
+}
+
+.data-editor-codemirror .cm-panel.cm-search button {
+	background: var(--interactive-normal);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 4px;
+	padding: 3px 8px;
+	cursor: pointer;
+}
+
+.data-editor-codemirror .cm-panel.cm-search button:hover {
+	background: var(--interactive-hover);
+}
+
+.data-editor-codemirror .cm-tooltip {
+	background: var(--background-secondary);
+	border: 1px solid var(--background-modifier-border);
+	color: var(--text-normal);
+	border-radius: 6px;
+	box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
+}
+
+.data-editor-codemirror .cm-tooltip-autocomplete > ul > li {
+	padding: 2px 8px;
+}
+
+.data-editor-codemirror .cm-tooltip-autocomplete > ul > li[aria-selected] {
+	background: var(--interactive-accent);
+	color: var(--text-on-accent);
+}
+
+.data-editor-codemirror .cm-selectionMatch,
+.data-editor-codemirror .cm-searchMatch {
+	background: rgba(var(--interactive-accent-rgb, 62, 137, 255), 0.22);
+	border-radius: 2px;
+}
+
+.data-editor-codemirror .cm-searchMatch-selected {
+	background: var(--interactive-accent);
+	color: var(--text-on-accent);
+}
+
+.data-editor-codemirror .cm-lint-marker-error   { color: var(--text-error); }
+.data-editor-codemirror .cm-lint-marker-warning { color: var(--text-warning); }
+
+.data-editor-codemirror .cm-tooltip-lint {
+	background: var(--background-secondary);
+	border-color: var(--background-modifier-border);
+	color: var(--text-normal);
+	max-width: 360px;
+}
+
+.data-editor-codemirror .cm-diagnostic {
+	border-left-color: var(--text-error);
+	padding: 4px 6px;
+}
+
+.data-editor-codemirror .cm-diagnostic-warning { border-left-color: var(--text-warning); }
+.data-editor-codemirror .cm-diagnostic-info    { border-left-color: var(--text-muted); }
+
+.data-editor-codemirror .cm-gutter-lint .cm-gutterElement { padding: 0 2px; }
+
 .data-editor-source {
 	flex: 1;
 	min-height: 0;

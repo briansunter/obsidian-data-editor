@@ -17,6 +17,8 @@ export interface DataEditorSettings {
 	yamlShowAnchors: boolean;
 	yamlConfirmLossy: boolean;
 
+	sourceWrap: boolean;
+
 	schemaValidationEnabled: boolean;
 	schemaMappingsRaw: string;
 
@@ -36,6 +38,8 @@ export const DEFAULT_SETTINGS: DataEditorSettings = {
 
 	yamlShowAnchors: true,
 	yamlConfirmLossy: true,
+
+	sourceWrap: false,
 
 	schemaValidationEnabled: false,
 	schemaMappingsRaw: "# pattern => schema-path\n# example: configs/*.json => schemas/config.schema.json\n",
@@ -124,6 +128,18 @@ export class DataEditorSettingTab extends PluginSettingTab {
 			.addToggle((toggle) =>
 				toggle.setValue(this.plugin.settings.jsonTrailingNewline).onChange(async (value) => {
 					this.plugin.settings.jsonTrailingNewline = value;
+					await this.plugin.saveSettings();
+				}),
+			);
+
+		new Setting(containerEl).setName("Source editor").setHeading();
+
+		new Setting(containerEl)
+			.setName("Wrap long lines")
+			.setDesc("Soft-wrap lines that overflow the editor width")
+			.addToggle((toggle) =>
+				toggle.setValue(this.plugin.settings.sourceWrap).onChange(async (value) => {
+					this.plugin.settings.sourceWrap = value;
 					await this.plugin.saveSettings();
 				}),
 			);

@@ -5,6 +5,7 @@ import {
 	isPair,
 	isScalar,
 	isSeq,
+	LineCounter,
 	parseAllDocuments,
 	Scalar,
 	YAMLMap,
@@ -12,6 +13,7 @@ import {
 	type Node,
 	type Pair,
 	type ParsedNode,
+	type YAMLError,
 } from "yaml";
 import type {
 	DataDocumentAdapter,
@@ -32,7 +34,18 @@ import {
 	type DataPath,
 } from "../model/path";
 import { emptyValueForType, type DataOperation } from "../model/operations";
-import { createDiagnostic, type NodeDiagnostic } from "../model/diagnostics";
+import {
+	createDiagnostic,
+	type NodeDiagnostic,
+	type SourceLocation,
+} from "../model/diagnostics";
+
+function yamlErrorLocation(err: YAMLError): SourceLocation | undefined {
+	const offset = err.pos?.[0];
+	const lp = err.linePos?.[0];
+	if (offset === undefined && !lp) return undefined;
+	return { offset, line: lp?.line, column: lp?.col };
+}
 
 interface YamlState {
 	documents: Document[];
@@ -75,7 +88,8 @@ export const yamlAdapter: DataDocumentAdapter = {
 
 	parse(source: string): ParseResult {
 		try {
-			const documents = parseAllDocuments(source);
+			const lineCounter = new LineCounter();
+			const documents = parseAllDocuments(source, { lineCounter });
 			const diagnostics: NodeDiagnostic[] = [];
 			let hasFatalError = false;
 			documents.forEach((doc, i) => {
@@ -86,6 +100,7 @@ export const yamlAdapter: DataDocumentAdapter = {
 							severity: "error",
 							source: "parser",
 							message: documents.length > 1 ? `[doc ${i + 1}] ${err.message}` : err.message,
+							location: yamlErrorLocation(err),
 						}),
 					);
 				}
@@ -95,6 +110,7 @@ export const yamlAdapter: DataDocumentAdapter = {
 							severity: "warning",
 							source: "parser",
 							message: documents.length > 1 ? `[doc ${i + 1}] ${warn.message}` : warn.message,
+							location: yamlErrorLocation(warn),
 						}),
 					);
 				}
@@ -118,7 +134,7 @@ export const yamlAdapter: DataDocumentAdapter = {
 	serialize(document: ParsedDocument, _options: SerializeOptions): SerializeResult {
 		const state = getState(document);
 		const parts = state.documents.map((doc) => {
-			forceBlockStyle(doc.contents as Node | null);
+			forceBlockStyle(doc.contents);
 			return doc.toString();
 		});
 		const text = parts.length > 1 ? parts.join("") : parts[0] ?? "";
