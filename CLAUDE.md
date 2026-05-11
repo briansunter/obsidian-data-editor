@@ -76,3 +76,17 @@ This is the core abstraction — understand it before changing edit behavior.
 ## Testing
 
 There is no Jest/Vitest setup. `scripts/smoke.ts` is a hand-rolled assertion script that exercises the adapter contract (parse → operation → serialize round-trips, comment/anchor preservation, path-id collision, sort-keys-on-format). Run it with `bun scripts/smoke.ts`. When changing adapter or path/operation behavior, add a case here.
+
+## Agent skills
+
+### Issue tracker
+
+Issues are tracked locally as markdown files under `.scratch/<feature>/` in this repo. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Canonical default vocabulary (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context repo — one `CONTEXT.md` + `docs/adr/` at the repo root (lazily created by `/grill-with-docs`). See `docs/agents/domain.md`.
