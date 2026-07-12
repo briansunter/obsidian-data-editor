@@ -1,4 +1,11 @@
-import { useEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from "react";
+import {
+	useEffect,
+	useRef,
+	useState,
+	type CSSProperties,
+	type KeyboardEvent as ReactKeyboardEvent,
+	type MouseEvent as ReactMouseEvent,
+} from "react";
 import { setIcon } from "obsidian";
 import type { TreeNode } from "../model/tree";
 import type { StructuredValueType } from "../model/operations";
@@ -13,9 +20,11 @@ export interface TreeRowAction {
 }
 
 interface TreeRowProps {
+	domId: string;
 	node: TreeNode;
-	currentValue: unknown;
+	getCurrentValue: () => unknown;
 	selected: boolean;
+	currentMatch: boolean;
 	expanded: boolean;
 	matchKey: boolean;
 	matchValue: boolean;
@@ -44,9 +53,23 @@ interface IconButtonProps {
 	className?: string;
 	variant?: "default" | "danger";
 	active?: boolean;
+	ariaHasPopup?: "menu";
+	ariaExpanded?: boolean;
+	ariaControls?: string;
 }
 
-function IconButton({ icon, title, onClick, disabled, className, variant, active }: IconButtonProps) {
+function IconButton({
+	icon,
+	title,
+	onClick,
+	disabled,
+	className,
+	variant,
+	active,
+	ariaHasPopup,
+	ariaExpanded,
+	ariaControls,
+}: IconButtonProps) {
 	const ref = useRef<HTMLButtonElement | null>(null);
 	useEffect(() => {
 		const el = ref.current;
@@ -66,7 +89,9 @@ function IconButton({ icon, title, onClick, disabled, className, variant, active
 			onClick={onClick}
 			disabled={disabled}
 			className={cls || undefined}
-			tabIndex={-1}
+			aria-haspopup={ariaHasPopup}
+			aria-expanded={ariaExpanded}
+			aria-controls={ariaControls}
 		/>
 	);
 }
@@ -75,9 +100,10 @@ interface IconSpanProps {
 	icon: string;
 	className?: string;
 	title?: string;
+	label?: string;
 }
 
-function IconSpan({ icon, className, title }: IconSpanProps) {
+function IconSpan({ icon, className, title, label }: IconSpanProps) {
 	const ref = useRef<HTMLSpanElement | null>(null);
 	useEffect(() => {
 		const el = ref.current;
@@ -85,14 +111,25 @@ function IconSpan({ icon, className, title }: IconSpanProps) {
 		el.innerHTML = "";
 		setIcon(el as unknown as HTMLElement, icon);
 	}, [icon]);
-	return <span ref={ref} className={className} title={title} aria-hidden="true" />;
+	return (
+		<span
+			ref={ref}
+			className={className}
+			title={title}
+			role={label ? "img" : undefined}
+			aria-label={label}
+			aria-hidden={label ? undefined : true}
+		/>
+	);
 }
 
 export default function TreeRow(props: TreeRowProps) {
 	const {
+		domId,
 		node,
-		currentValue,
+		getCurrentValue,
 		selected,
+		currentMatch,
 		expanded,
 		matchKey,
 		matchValue,
@@ -126,9 +163,21 @@ export default function TreeRow(props: TreeRowProps) {
 
 	const hasError = diagnostics.some((d) => d.severity === "error");
 	const hasWarning = diagnostics.some((d) => d.severity === "warning");
+	const diagnosticSeverity = hasError ? "error" : hasWarning ? "warning" : "info";
+	const diagnosticIcon =
+		diagnosticSeverity === "error"
+			? "alert-circle"
+			: diagnosticSeverity === "warning"
+				? "alert-triangle"
+				: "info";
+	const diagnosticLabel = diagnostics
+		.map((diagnostic) => `${diagnostic.severity}: ${diagnostic.message}`)
+		.join(". ");
+	const convertMenuId = `data-editor-convert-menu-${node.id}`;
 	const className = [
 		"data-editor-row",
 		selected && "data-editor-row-selected",
+		currentMatch && "data-editor-row-current-match",
 		matchKey && "data-editor-row-match",
 		hasError && "data-editor-row-error",
 		!hasError && hasWarning && "data-editor-row-warning",
@@ -145,14 +194,16 @@ export default function TreeRow(props: TreeRowProps) {
 
 	return (
 		<div
+			id={domId}
 			className={className}
 			style={rowStyle}
 			onClick={onSelect}
 			role="treeitem"
 			aria-level={node.depth + 1}
 			aria-selected={selected || undefined}
+			aria-current={currentMatch ? "true" : undefined}
 			aria-expanded={ariaExpanded}
-			tabIndex={selected ? 0 : -1}
+			tabIndex={-1}
 		>
 			<DisclosureButton
 				expandable={node.expandable && node.childCount > 0}
@@ -167,15 +218,19 @@ export default function TreeRow(props: TreeRowProps) {
 				{editingKey && node.key !== null ? (
 					<input
 						className="data-editor-scalar-input"
+						aria-label={`Edit key ${node.key}`}
 						value={keyDraft}
 						autoFocus
+						onClick={(e) => e.stopPropagation()}
 						onChange={(e) => setKeyDraft(e.target.value)}
 						onBlur={() => {
 							setEditingKey(false);
 							if (keyDraft && keyDraft !== node.key) onCommitKey(keyDraft);
 						}}
 						onKeyDown={(e) => {
+							e.stopPropagation();
 							if (e.key === "Enter") {
+								e.preventDefault();
 								setEditingKey(false);
 								if (keyDraft && keyDraft !== node.key) onCommitKey(keyDraft);
 							}
@@ -207,11 +262,9 @@ export default function TreeRow(props: TreeRowProps) {
 
 			{diagnostics.length > 0 && (
 				<IconSpan
-					icon={hasError ? "alert-circle" : "alert-triangle"}
-					className={`data-editor-diagnostic-marker data-editor-diagnostic-marker-${
-						hasError ? "error" : "warning"
-					}`}
-					title={diagnostics.map((d) => d.message).join("\n")}
+					icon={diagnosticIcon}
+					className={`data-editor-diagnostic-marker data-editor-diagnostic-marker-${diagnosticSeverity}`}
+					label={diagnosticLabel}
 				/>
 			)}
 
@@ -245,9 +298,9 @@ export default function TreeRow(props: TreeRowProps) {
 
 			<span className={`data-editor-value${isScalarValueType ? ` data-editor-value-${node.valueType}` : ""}`}>
 				{editingValue && editable ? (
-					<ScalarEditor
-						valueType={node.valueType}
-						value={currentValue}
+						<ScalarEditor
+							valueType={node.valueType}
+							value={getCurrentValue()}
 						onCommit={(next) => {
 							setEditingValue(false);
 							onCommitValue(next);
@@ -268,22 +321,51 @@ export default function TreeRow(props: TreeRowProps) {
 				)}
 			</span>
 
-			<span className="data-editor-row-actions" onClick={(e) => e.stopPropagation()}>
-				{node.expandable && (
-					<IconButton icon="plus" title="Add child" onClick={onAddChild} />
-				)}
+			<span
+				className="data-editor-row-actions"
+				onClick={(e) => e.stopPropagation()}
+				onKeyDown={(e: ReactKeyboardEvent<HTMLSpanElement>) => {
+					// Tree navigation is owned by the row wrapper. Controls inside a row
+					// must retain their normal keyboard behavior instead.
+					e.stopPropagation();
+					if (e.key === "Escape" && showConvert) {
+						e.preventDefault();
+						setShowConvert(false);
+					}
+				}}
+			>
+					{node.expandable && (
+						<IconButton icon="plus" title="Add child" onClick={onAddChild} />
+					)}
+					{node.key !== null && (
+						<IconButton
+							icon="pencil"
+							title="Edit key"
+							onClick={() => {
+								setKeyDraft(node.key ?? "");
+								setEditingKey(true);
+							}}
+						/>
+					)}
+					{editable && (
+						<IconButton icon="pencil-line" title="Edit value" onClick={() => setEditingValue(true)} />
+					)}
 				<IconButton
 					icon="repeat-2"
 					title="Convert type"
 					active={showConvert}
+					ariaHasPopup="menu"
+					ariaExpanded={showConvert}
+					ariaControls={showConvert ? convertMenuId : undefined}
 					onClick={() => setShowConvert((v) => !v)}
 				/>
 				{showConvert && (
-					<span className="data-editor-convert-menu">
+					<span id={convertMenuId} className="data-editor-convert-menu" role="menu" aria-label="Convert type">
 						{CONVERT_TYPES.map((t) => (
 							<button
 								key={t}
 								type="button"
+								role="menuitem"
 								onClick={() => {
 									setShowConvert(false);
 									onConvertType(t);

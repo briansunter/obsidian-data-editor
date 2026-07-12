@@ -14,6 +14,7 @@ _Avoid_: Driver, backend, handler.
 
 **Path** (`DataPath`):
 A list of segments (`key`, `index`, or `document`) that locates a node inside a **Document**. Has three canonical encodings: an internal id (URL-encoded, collision-safe), a JSON Pointer (RFC 6901, for "copy path"), and a dot path (display only).
+Because `key` segments are strings, valid YAML constructs with non-string or otherwise ambiguous mapping keys are deliberately source-only (`ParsedDocument.treeSupported === false`).
 _Avoid_: Pointer, location, address (each is overloaded with a specific encoding).
 
 **Operation** (`DataOperation`):
@@ -25,7 +26,7 @@ One row in the visual tree, flattened from a **Document** via `Adapter.buildTree
 _Avoid_: Row, item, node (overloaded with YAML AST `Node`).
 
 **Lossiness**:
-A signal on `OperationResult` (`{ level: "warn" | "error", reason }`) that the **Operation** could not be applied without dropping comments, anchors, or styling. The UI shows a confirm prompt; cancelling discards the in-place AST mutation by bumping `parseEpoch` to force a re-parse from the unchanged source.
+A signal on `OperationResult` (`{ level: "warn" | "error", reason }`) that the **Operation** could not be applied without dropping comments, anchors, or styling. The UI shows a confirm prompt; cancelling simply discards the candidate **Document** returned by the **Adapter**.
 _Avoid_: Warning, conflict (lossiness is specifically about preservation, not validity).
 
 **Mode**:
@@ -47,8 +48,9 @@ _Avoid_: Rule, binding, association.
 ## Relationships
 
 - A file holds one or more **Documents**; each **Document** is parsed by exactly one **Adapter**.
-- Every UI edit is an **Operation** dispatched through the **Adapter**; the **Adapter** mutates its **Document** representation (JS object for JSON, AST in place for YAML) and returns an `OperationResult`.
-- An **Operation** may yield **Lossiness**; the UI prompts the user; cancelling discards the AST mutation via `parseEpoch` bump.
+- Every UI edit is an **Operation** dispatched through the **Adapter**; the **Adapter** returns a new **Document** and never mutates its input. YAML achieves this by cloning the active AST document before applying an **Operation**.
+- The **Adapter**'s `TreeNode` projection is authoritative for search. Valid constructs that cannot produce a safe projection keep their exact source and remain editable in **Source mode**.
+- An **Operation** may yield **Lossiness**; the UI prompts the user and commits only the returned candidate **Document** after confirmation.
 - **TreeNodes** are derived (not stored) — recomputed from the **Document** + the `expanded` id set on each render.
 - A **Mapping** binds a file glob to a vault-local schema; schema **Diagnostics** are merged with parser **Diagnostics**.
 
@@ -60,8 +62,8 @@ _Avoid_: Rule, binding, association.
 > **Dev:** "What about converting a scalar to an array?"
 > **Domain expert:** "That's an `Operation` of type `convert-node`. The AST replaces the scalar node, so any inline comment on it is dropped. The **Adapter** returns `{ level: "warn", reason: "Type conversion replaced the node" }` and the UI shows the lossy-edit prompt."
 >
-> **Dev:** "And if the user clicks Cancel in that prompt — the AST already mutated, right?"
-> **Domain expert:** "Right, but we don't roll back the AST. We bump `parseEpoch` so `DataEditorApp` re-parses the unchanged `source` string into a fresh AST. The mutated one gets garbage-collected. This is why every render path holds onto `source` as the source of truth."
+> **Dev:** "And if the user selects Cancel in that prompt?"
+> **Domain expert:** "The **Adapter** changed only a cloned candidate AST. `DataEditorApp` keeps the original parsed **Document** and unchanged `source`, so cancellation is a simple discard rather than a rollback or re-parse."
 
 ## Flagged ambiguities
 

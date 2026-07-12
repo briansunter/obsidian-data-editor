@@ -52,10 +52,13 @@ export default function ScalarEditor({ valueType, value, onCommit, onCancel }: S
 		return (
 			<select
 				className="data-editor-scalar-input"
+				aria-label="Edit boolean value"
 				value={draft}
+				onClick={(e) => e.stopPropagation()}
 				onChange={(e) => setDraft(e.target.value)}
 				onBlur={commit}
 				onKeyDown={(e) => {
+					e.stopPropagation();
 					if (e.key === "Enter") commit();
 					if (e.key === "Escape") onCancel();
 				}}
@@ -77,12 +80,15 @@ export default function ScalarEditor({ valueType, value, onCommit, onCancel }: S
 			ref={inputRef}
 			className="data-editor-scalar-input"
 			type="text"
+			aria-label={`Edit ${valueType} value`}
 			placeholder={placeholder}
-			value={draft}
-			onChange={(e) => setDraft(e.target.value)}
+		value={draft}
+		onClick={(e) => e.stopPropagation()}
+		onChange={(e) => setDraft(e.target.value)}
 			onBlur={commit}
-			onKeyDown={(e) => {
-				if (e.key === "Enter") {
+		onKeyDown={(e) => {
+			e.stopPropagation();
+			if (e.key === "Enter") {
 					e.preventDefault();
 					commit();
 				}

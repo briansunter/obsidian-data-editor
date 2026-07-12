@@ -44,6 +44,36 @@ config.yaml => schemas/config.json
 			{ pattern: "c", schemaPath: "d" },
 		]);
 	});
+
+	test("normalizes harmless current-directory and repeated-slash segments", () => {
+		expect(parseSchemaMappings("data/*.json => ./schemas//data.json")).toEqual([
+			{ pattern: "data/*.json", schemaPath: "schemas/data.json" },
+		]);
+	});
+
+	test("ignores mappings with non-vault schema paths", () => {
+		const raw = [
+			"absolute.json => /schemas/data.json",
+			"url.json => https://example.test/schema.json",
+			"prefixed-url.json => ./https://example.test/schema.json",
+			"drive.json => C:/schemas/data.json",
+			"prefixed-drive.json => ./C:/schemas/data.json",
+			"backslash.json => schemas\\data.json",
+			"parent.json => schemas/../data.json",
+		].join("\n");
+		expect(parseSchemaMappings(raw)).toEqual([]);
+	});
+
+	test("ignores empty, dot-only, and traversal schema paths", () => {
+		const raw = [
+			"empty.json =>",
+			"dot.json => .",
+			"dot-slash.json => ./",
+			"traversal.json => ..",
+			"nested-traversal.json => schemas/x/../../data.json",
+		].join("\n");
+		expect(parseSchemaMappings(raw)).toEqual([]);
+	});
 });
 
 describe("buildSchemaRegistry", () => {

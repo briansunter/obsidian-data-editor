@@ -7,6 +7,7 @@ import {
 	isSeq,
 	LineCounter,
 	parseAllDocuments,
+	parseDocument,
 	Scalar,
 	YAMLMap,
 	YAMLSeq,
@@ -27,6 +28,7 @@ import type { TreeNode, NodeMetadata, ValueType, DataNodeKind } from "../model/t
 import { classifyValue, valuePreview as scalarPreview } from "../model/tree";
 import {
 	pathAppend,
+	pathEquals,
 	pathLast,
 	pathParent,
 	pathRoot,
@@ -40,6 +42,8 @@ import {
 	type SourceLocation,
 } from "../model/diagnostics";
 
+const MAX_YAML_ALIAS_COUNT = 100;
+
 function yamlErrorLocation(err: YAMLError): SourceLocation | undefined {
 	const offset = err.pos?.[0];
 	const lp = err.linePos?.[0];
@@ -51,6 +55,8 @@ interface YamlState {
 	documents: Document[];
 	activeIndex: number;
 	version: number;
+	preservedEmptySource?: string;
+	preservedSource?: string;
 }
 
 function getState(document: ParsedDocument): YamlState {
@@ -63,14 +69,69 @@ function activeDocument(state: YamlState): Document | null {
 
 function makeParsedDocument(state: YamlState): ParsedDocument {
 	const active = activeDocument(state);
-	const value = active ? (active.toJS({ maxAliasCount: -1 }) as unknown) : null;
+	const treeSupported = state.documents.every((document) => yamlNodeSupportsTree(document.contents));
+	const value = active && treeSupported
+		? (active.toJS({ maxAliasCount: MAX_YAML_ALIAS_COUNT }) as unknown)
+		: null;
 	return {
 		format: "yaml",
 		value,
+		treeSupported,
 		raw: { ...state, version: state.version + 1 },
 		documentCount: state.documents.length,
 		activeDocumentIndex: state.activeIndex,
 	};
+}
+
+function yamlNodeSupportsTree(
+	node: Node | null | undefined,
+	anchors: Set<string> = new Set(),
+): boolean {
+	if ((isScalar(node) || isMap(node) || isSeq(node)) && node.anchor) {
+		if (anchors.has(node.anchor)) return false;
+		anchors.add(node.anchor);
+	}
+	if (isMap(node)) {
+		if (node.tag && node.tag !== "!!map" && node.tag !== "tag:yaml.org,2002:map") return false;
+		const keys = new Set<string>();
+		for (const pair of node.items) {
+			if (
+				!yamlNodeSupportsTree(pair.key as Node | null | undefined, anchors)
+				|| !isScalar(pair.key)
+				|| typeof pair.key.value !== "string"
+				|| pair.key.value === "<<"
+				|| keys.has(pair.key.value)
+			) {
+				return false;
+			}
+			keys.add(pair.key.value);
+			if (!yamlNodeSupportsTree(pair.value as Node | null | undefined, anchors)) return false;
+		}
+		return true;
+	}
+	if (isSeq(node)) {
+		if (node.tag && node.tag !== "!!seq" && node.tag !== "tag:yaml.org,2002:seq") return false;
+		return node.items.every((item) => yamlNodeSupportsTree(item as Node | null | undefined, anchors));
+	}
+	if (isScalar(node)) {
+		if (typeof node.value === "number") return yamlNumberSupportsTree(node);
+		return node.value === null || typeof node.value === "string" || typeof node.value === "boolean";
+	}
+	return node === null || node === undefined || isAlias(node);
+}
+
+function yamlNumberSupportsTree(node: Scalar): boolean {
+	const value = node.value;
+	if (typeof value !== "number" || !Number.isFinite(value)) return false;
+	if (typeof node.source === "string") {
+		const decimal = /^[+-]?((?:0|[1-9]\d*)(?:\.\d+)?)(?:[eE][+-]?\d+)?$/.exec(node.source);
+		if (!decimal) return false;
+		const mantissa = decimal[1] ?? "";
+		const significantDigits = mantissa.replace(".", "").replace(/^0+/, "");
+		if (significantDigits.length > 15) return false;
+		if (value === 0 && /[1-9]/.test(mantissa)) return false;
+	}
+	return !Number.isInteger(value) || Number.isSafeInteger(value);
 }
 
 function dataPathSegments(path: DataPath): (string | number)[] {
@@ -81,6 +142,20 @@ function dataPathSegments(path: DataPath): (string | number)[] {
 		else out.push(seg.index);
 	}
 	return out;
+}
+
+function parseEmptyYamlDocument(source: string): Document {
+	const hasDirective = source.split(/\r?\n/).some((line) => line.trimStart().startsWith("%"));
+	const separator = source.length > 0 && !source.endsWith("\n") ? "\n" : "";
+	const parseSource = hasDirective ? `${source}${separator}---\n` : source;
+	return parseDocument(parseSource, { lineCounter: new LineCounter() });
+}
+
+function hasOnlyEmptyYamlContent(documents: Document[]): boolean {
+	return documents.every((doc) => {
+		if (doc.contents === null) return true;
+		return isScalar(doc.contents) && doc.contents.value === null && doc.contents.source === "";
+	});
 }
 
 export const yamlAdapter: DataDocumentAdapter = {
@@ -118,8 +193,44 @@ export const yamlAdapter: DataDocumentAdapter = {
 			if (hasFatalError) {
 				return { ok: false, document: null, diagnostics };
 			}
-			const docList = documents.length > 0 ? documents : [new Document(null)];
-			const state: YamlState = { documents: docList, activeIndex: 0, version: 0 };
+			let hasMaterializationError = false;
+			documents.forEach((doc, index) => {
+				if (!yamlNodeSupportsTree(doc.contents)) return;
+				try {
+					doc.toJS({ maxAliasCount: MAX_YAML_ALIAS_COUNT });
+				} catch (error) {
+					hasMaterializationError = true;
+					const detail = error instanceof Error ? error.message : String(error);
+					diagnostics.push(createDiagnostic({
+						severity: "error",
+						source: "parser",
+						message: `${documents.length > 1 ? `[doc ${index + 1}] ` : ""}${detail}`,
+					}));
+				}
+			});
+			if (hasMaterializationError) {
+				return { ok: false, document: null, diagnostics };
+			}
+			documents.forEach((doc, index) => {
+				if (yamlNodeSupportsTree(doc.contents)) return;
+				diagnostics.push(createDiagnostic({
+					severity: "warning",
+					source: "parser",
+					message: `${documents.length > 1 ? `[doc ${index + 1}] ` : ""}Tree editing requires unique string mapping keys. Use source mode for this document.`,
+				}));
+			});
+			const hasNoDocuments = documents.length === 0;
+			const docList = hasNoDocuments ? [parseEmptyYamlDocument(source)] : documents;
+			const preserveEmptySource = hasNoDocuments || hasOnlyEmptyYamlContent(documents);
+			const state: YamlState = {
+				documents: docList,
+				activeIndex: 0,
+				version: 0,
+				preservedEmptySource: preserveEmptySource ? source : undefined,
+				preservedSource: docList.some((doc) => !yamlNodeSupportsTree(doc.contents))
+					? source
+					: undefined,
+			};
 			return { ok: true, document: makeParsedDocument(state), diagnostics };
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -131,12 +242,17 @@ export const yamlAdapter: DataDocumentAdapter = {
 		}
 	},
 
+	selectDocument(document: ParsedDocument, index: number): ParsedDocument {
+		const state = getState(document);
+		if (index < 0 || index >= state.documents.length) return document;
+		return makeParsedDocument({ ...state, activeIndex: index, version: state.version + 1 });
+	},
+
 	serialize(document: ParsedDocument, _options: SerializeOptions): SerializeResult {
 		const state = getState(document);
-		const parts = state.documents.map((doc) => {
-			forceBlockStyle(doc.contents);
-			return doc.toString();
-		});
+		if (state.preservedEmptySource !== undefined) return { text: state.preservedEmptySource };
+		if (state.preservedSource !== undefined) return { text: state.preservedSource };
+		const parts = state.documents.map((doc) => doc.toString());
 		const text = parts.length > 1 ? parts.join("") : parts[0] ?? "";
 		return { text };
 	},
@@ -144,29 +260,37 @@ export const yamlAdapter: DataDocumentAdapter = {
 	buildTree(document: ParsedDocument, expanded: Set<string>): TreeNode[] {
 		const state = getState(document);
 		const doc = activeDocument(state);
-		if (!doc) return [];
+		if (!doc || document.treeSupported === false) return [];
 		return buildYamlTree(doc.contents, expanded);
 	},
 
 	getValue(document: ParsedDocument, path: DataPath): unknown {
+		if (path.format !== "yaml" || path.segments.some((segment) => segment.type === "document")) return undefined;
 		const state = getState(document);
 		const doc = activeDocument(state);
-		if (!doc) return undefined;
+		if (!doc || document.treeSupported === false) return undefined;
 		const segs = dataPathSegments(path);
-		if (segs.length === 0) return doc.toJS({ maxAliasCount: -1 }) as unknown;
+		if (segs.length === 0) return doc.toJS({ maxAliasCount: MAX_YAML_ALIAS_COUNT }) as unknown;
+		try {
+			assertValidYamlPath(doc, segs);
+		} catch {
+			return undefined;
+		}
 		const node = doc.getIn(segs, true);
 		if (isScalar(node)) return node.value;
 		if (isAlias(node)) return `*${node.source}`;
 		if (node === undefined) return undefined;
-		const maybe = doc.getIn(segs);
-		return maybe;
+		if (isMap(node) || isSeq(node)) {
+			return node.toJS(doc, { maxAliasCount: MAX_YAML_ALIAS_COUNT }) as unknown;
+		}
+		return doc.getIn(segs);
 	},
 
 	applyOperation(document: ParsedDocument, operation: DataOperation): OperationResult {
 		const state = getState(document);
-		const doc = activeDocument(state);
+		const active = activeDocument(state);
 		const diagnostics: NodeDiagnostic[] = [];
-		if (!doc) {
+		if (!active) {
 			return {
 				ok: false,
 				document,
@@ -174,9 +298,27 @@ export const yamlAdapter: DataDocumentAdapter = {
 				reason: "No active document",
 			};
 		}
+		if (document.treeSupported === false) {
+			const message = "Tree Operations require unique string YAML mapping keys; use source mode";
+			return {
+				ok: false,
+				document,
+				diagnostics: [createDiagnostic({ severity: "error", source: "operation", message })],
+				reason: message,
+			};
+		}
 		try {
+			const doc = active.clone();
+			if (active.directives?.docEnd && doc.directives) doc.directives.docEnd = true;
 			const lossy = applyYamlOperation(doc, operation, diagnostics);
-			const nextState: YamlState = { ...state, version: state.version + 1 };
+			const documents = [...state.documents];
+			documents[state.activeIndex] = doc;
+			const nextState: YamlState = {
+				...state,
+				documents,
+				version: state.version + 1,
+				preservedEmptySource: undefined,
+			};
 			return {
 				ok: true,
 				document: makeParsedDocument(nextState),
@@ -185,28 +327,14 @@ export const yamlAdapter: DataDocumentAdapter = {
 			};
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
+			if (error instanceof YamlOperationRefusal) {
+				return { ok: false, document, diagnostics, reason: message, lossiness: error.lossiness };
+			}
 			diagnostics.push(createDiagnostic({ severity: "error", source: "operation", message }));
 			return { ok: false, document, diagnostics, reason: message };
 		}
 	},
 };
-
-function forceBlockStyle(node: Node | null | undefined): void {
-	if (!node) return;
-	if (isMap(node)) {
-		node.flow = false;
-		for (const item of node.items) {
-			forceBlockStyle(item.value as Node | null | undefined);
-		}
-		return;
-	}
-	if (isSeq(node)) {
-		node.flow = false;
-		for (const item of node.items) {
-			forceBlockStyle(item as Node | null | undefined);
-		}
-	}
-}
 
 function buildYamlTree(root: Node | null, expanded: Set<string>): TreeNode[] {
 	const rows: TreeNode[] = [];
@@ -360,36 +488,69 @@ function stringifyPairKey(pair: Pair): string {
 
 type LossyInfo = { level: "warn" | "error"; reason: string };
 
+class YamlOperationRefusal extends Error {
+	constructor(message: string, readonly lossiness: LossyInfo) {
+		super(message);
+	}
+}
+
 function isContainerValue(v: unknown): boolean {
 	return v !== null && typeof v === "object";
 }
 
 function applyYamlOperation(doc: Document, op: DataOperation, diagnostics: NodeDiagnostic[]): LossyInfo | null {
+	assertYamlOperationPaths(op);
+	if (op.type === "set-value" || op.type === "insert-child") {
+		assertNoYamlMergeKeys(op.value);
+	}
+	if (op.type !== "insert-child") {
+		const segs = dataPathSegments(op.path);
+		if (segs.length > 0 && !doc.hasIn(segs)) throw new Error("YAML operation target was not found");
+	}
 	switch (op.type) {
 		case "set-value": {
 			const segs = dataPathSegments(op.path);
+			assertValidYamlPath(doc, segs);
 			if (segs.length === 0) {
 				// Root replacement: doc.setIn([], ...) and bare-object assignment leave
 				// raw JS in doc.contents which yaml's serializer rejects ("Tag not resolved").
 				// createNode wraps the value in proper Scalar/YAMLMap/YAMLSeq nodes.
 				const wasEmpty = doc.contents === null;
 				if (isScalar(doc.contents) && !isContainerValue(op.value)) {
-					(doc.contents).value = op.value as Scalar["value"];
+					if (hasIncompatibleScalarTag(doc.contents, op.value)) {
+						refuseAliasedAnchorRemoval(doc, doc.contents, diagnostics);
+						doc.contents = doc.createNode(op.value) as ParsedNode;
+						return { level: "warn", reason: "Changing the scalar type dropped an incompatible YAML tag" };
+					}
+					setYamlScalarValue(doc.contents, op.value);
 					return null;
 				}
+				refuseAliasedAnchorRemoval(doc, doc.contents, diagnostics);
 				doc.contents = doc.createNode(op.value) as ParsedNode;
 				if (wasEmpty) return null;
 				return { level: "warn", reason: "Replacing the root may drop top-level comments" };
 			}
 			const node = doc.getIn(segs, true) as Node | null;
 			if (isScalar(node)) {
-				node.value = op.value as Scalar["value"];
+				if (isContainerValue(op.value)) {
+					refuseAliasedAnchorRemoval(doc, node, diagnostics);
+					doc.setIn(segs, doc.createNode(op.value));
+					return { level: "warn", reason: "Replacing a scalar with a collection may drop comments or styling" };
+				}
+				if (hasIncompatibleScalarTag(node, op.value)) {
+					refuseAliasedAnchorRemoval(doc, node, diagnostics);
+					doc.setIn(segs, doc.createNode(op.value));
+					return { level: "warn", reason: "Changing the scalar type dropped an incompatible YAML tag" };
+				}
+				setYamlScalarValue(node, op.value);
 				return null;
 			}
-			doc.setIn(segs, op.value);
+			refuseAliasedAnchorRemoval(doc, node, diagnostics);
+			doc.setIn(segs, doc.createNode(op.value));
 			return { level: "warn", reason: "Replacing a non-scalar may drop comments or styling" };
 		}
 		case "rename-key": {
+			assertValidYamlPath(doc, dataPathSegments(op.path));
 			const last = pathLast(op.path);
 			if (!last || last.type !== "key") throw new Error("Cannot rename a non-object key");
 			const parentPath = pathParent(op.path);
@@ -401,6 +562,7 @@ function applyYamlOperation(doc: Document, op: DataOperation, diagnostics: NodeD
 			const item = map.items.find((p) => stringifyPairKey(p) === last.key);
 			if (!item) throw new Error(`Key "${last.key}" not found`);
 			if (last.key === op.nextKey) return null;
+			assertSafeYamlTreeKey(op.nextKey);
 			if (map.items.some((p) => stringifyPairKey(p) === op.nextKey)) {
 				throw new Error(`Key "${op.nextKey}" already exists`);
 			}
@@ -413,6 +575,19 @@ function applyYamlOperation(doc: Document, op: DataOperation, diagnostics: NodeD
 		}
 		case "insert-child": {
 			const parentSegs = dataPathSegments(op.parentPath);
+			assertValidYamlPath(doc, parentSegs);
+			if ((op.position === "before" || op.position === "after") && !op.referencePath) {
+				throw new Error(`${op.position} insertion requires a reference path`);
+			}
+			if (op.referencePath) {
+				const referenceParent = pathParent(op.referencePath);
+				if (!referenceParent || !pathEquals(referenceParent, op.parentPath)) {
+					throw new Error("Insert reference must be an immediate child of the parent path");
+				}
+				const referenceSegs = dataPathSegments(op.referencePath);
+				assertValidYamlPath(doc, referenceSegs);
+				if (!doc.hasIn(referenceSegs)) throw new Error("Insert reference target was not found");
+			}
 			const parent = parentSegs.length === 0 ? (doc.contents) : (doc.getIn(parentSegs, true) as Node | null);
 			if (isSeq(parent)) {
 				const created = doc.createNode(op.value) as ParsedNode;
@@ -422,6 +597,7 @@ function applyYamlOperation(doc: Document, op: DataOperation, diagnostics: NodeD
 			}
 			if (isMap(parent)) {
 				if (!op.key) throw new Error("Object insert requires a key");
+				assertSafeYamlTreeKey(op.key);
 				if (parent.items.some((p) => stringifyPairKey(p) === op.key)) {
 					throw new Error(`Key "${op.key}" already exists`);
 				}
@@ -433,12 +609,16 @@ function applyYamlOperation(doc: Document, op: DataOperation, diagnostics: NodeD
 			throw new Error("Cannot insert into a non-collection");
 		}
 		case "delete-node": {
+			assertValidYamlPath(doc, dataPathSegments(op.path));
 			const last = pathLast(op.path);
 			const parentPath = pathParent(op.path);
 			if (!last || !parentPath) throw new Error("Cannot delete root");
 			const parentSegs = dataPathSegments(parentPath);
 			const parent = parentSegs.length === 0 ? (doc.contents) : (doc.getIn(parentSegs, true) as Node | null);
 			if (isSeq(parent) && last.type === "index") {
+				assertValidSequenceIndex(parent, last.index);
+				const removed = parent.items[last.index];
+				refuseAliasedAnchorRemoval(doc, removed as Node | null | undefined, diagnostics);
 				parent.items.splice(last.index, 1);
 				return null;
 			}
@@ -446,21 +626,14 @@ function applyYamlOperation(doc: Document, op: DataOperation, diagnostics: NodeD
 				const idx = parent.items.findIndex((p) => stringifyPairKey(p) === last.key);
 				if (idx < 0) throw new Error(`Key "${last.key}" not found`);
 				const removed = parent.items[idx];
-				if (removed && hasAliasReferences(doc, removed)) {
-					diagnostics.push(
-						createDiagnostic({
-							severity: "warning",
-							source: "operation",
-							message: "Deleted node was referenced by an alias",
-						}),
-					);
-				}
+				refuseAliasedAnchorRemoval(doc, removed, diagnostics);
 				parent.items.splice(idx, 1);
 				return null;
 			}
 			throw new Error("Path/parent type mismatch");
 		}
 		case "duplicate-node": {
+			assertValidYamlPath(doc, dataPathSegments(op.path));
 			const last = pathLast(op.path);
 			const parentPath = pathParent(op.path);
 			if (!last || !parentPath) throw new Error("Cannot duplicate root");
@@ -468,8 +641,10 @@ function applyYamlOperation(doc: Document, op: DataOperation, diagnostics: NodeD
 			const parent = parentSegs.length === 0 ? (doc.contents) : (doc.getIn(parentSegs, true) as Node | null);
 			const segs = dataPathSegments(op.path);
 			const target = doc.getIn(segs, true) as Node | null;
+			refuseAnchoredCollectionDuplication(target, diagnostics);
 			const targetJs = (doc.getIn(segs)) ?? null;
 			if (isSeq(parent) && last.type === "index") {
+				assertValidSequenceIndex(parent, last.index);
 				const cloned = doc.createNode(targetJs) as ParsedNode;
 				parent.items.splice(last.index + 1, 0, cloned);
 				if (target) {
@@ -494,12 +669,14 @@ function applyYamlOperation(doc: Document, op: DataOperation, diagnostics: NodeD
 			throw new Error("Path/parent type mismatch");
 		}
 		case "move-node": {
+			assertValidYamlPath(doc, dataPathSegments(op.path));
 			const last = pathLast(op.path);
 			const parentPath = pathParent(op.path);
 			if (!last || !parentPath) throw new Error("Cannot move root");
 			const parentSegs = dataPathSegments(parentPath);
 			const parent = parentSegs.length === 0 ? (doc.contents) : (doc.getIn(parentSegs, true) as Node | null);
 			if (isSeq(parent) && last.type === "index") {
+				assertValidSequenceIndex(parent, last.index);
 				const targetIdx = op.direction === "up" ? last.index - 1 : last.index + 1;
 				if (targetIdx < 0 || targetIdx >= parent.items.length) return null;
 				const a = parent.items[last.index];
@@ -527,16 +704,23 @@ function applyYamlOperation(doc: Document, op: DataOperation, diagnostics: NodeD
 		}
 		case "convert-node": {
 			const segs = dataPathSegments(op.path);
+			assertValidYamlPath(doc, segs);
 			const replacement = emptyValueForType(op.nextType);
 			if (segs.length === 0) {
 				if (
 					isScalar(doc.contents) &&
 					(op.nextType === "string" || op.nextType === "number" || op.nextType === "boolean" || op.nextType === "null")
 				) {
-					(doc.contents).value = replacement as Scalar["value"];
+					if (hasIncompatibleScalarTag(doc.contents, replacement)) {
+						refuseAliasedAnchorRemoval(doc, doc.contents, diagnostics);
+						doc.contents = doc.createNode(replacement) as ParsedNode;
+						return { level: "warn", reason: "Type conversion dropped an incompatible YAML tag" };
+					}
+					setYamlScalarValue(doc.contents, replacement);
 					return null;
 				}
 				const wasEmpty = doc.contents === null;
+				refuseAliasedAnchorRemoval(doc, doc.contents, diagnostics);
 				doc.contents = doc.createNode(replacement) as ParsedNode;
 				if (wasEmpty) return null;
 				return { level: "warn", reason: "Type conversion replaced the root" };
@@ -546,13 +730,162 @@ function applyYamlOperation(doc: Document, op: DataOperation, diagnostics: NodeD
 				isScalar(node) &&
 				(op.nextType === "string" || op.nextType === "number" || op.nextType === "boolean" || op.nextType === "null")
 			) {
-				node.value = replacement as Scalar["value"];
+				if (hasIncompatibleScalarTag(node, replacement)) {
+					refuseAliasedAnchorRemoval(doc, node, diagnostics);
+					doc.setIn(segs, doc.createNode(replacement));
+					return { level: "warn", reason: "Type conversion dropped an incompatible YAML tag" };
+				}
+				setYamlScalarValue(node, replacement);
 				return null;
 			}
-			doc.setIn(segs, replacement);
+			refuseAliasedAnchorRemoval(doc, node, diagnostics);
+			doc.setIn(segs, doc.createNode(replacement));
 			return { level: "warn", reason: "Type conversion replaced the node" };
 		}
 	}
+}
+
+function setYamlScalarValue(node: Scalar, value: unknown): void {
+	const previousKind = node.value === null ? "null" : typeof node.value;
+	const nextKind = value === null ? "null" : typeof value;
+	node.value = value;
+	node.source = undefined;
+	if (previousKind !== nextKind) {
+		node.type = Scalar.PLAIN;
+		node.format = undefined;
+	}
+}
+
+function assertNoYamlMergeKeys(value: unknown, seen: WeakSet<object> = new WeakSet()): void {
+	if (value === null || typeof value !== "object") return;
+	if (seen.has(value)) return;
+	seen.add(value);
+	if (Array.isArray(value)) {
+		for (const item of value) assertNoYamlMergeKeys(item, seen);
+		return;
+	}
+	for (const key of Object.keys(value)) {
+		if (key === "<<") {
+			throw new Error('Cannot create the reserved YAML merge key "<<" in tree mode; use source mode');
+		}
+		assertNoYamlMergeKeys((value as Record<string, unknown>)[key], seen);
+	}
+}
+
+function assertSafeYamlTreeKey(key: string): void {
+	if (key === "<<") {
+		throw new Error('Cannot create the reserved YAML merge key "<<" in tree mode; use source mode');
+	}
+}
+
+function refuseAnchoredCollectionDuplication(
+	target: Node | null,
+	diagnostics: NodeDiagnostic[],
+): void {
+	if ((!isMap(target) && !isSeq(target)) || !nodeContainsAnchor(target)) return;
+	const message = "Cannot duplicate a YAML collection containing an anchor; use source mode";
+	diagnostics.push(createDiagnostic({
+		severity: "warning",
+		source: "operation",
+		message,
+	}));
+	throw new YamlOperationRefusal(message, {
+		level: "error",
+		reason: "Duplicating the collection would create duplicate anchors and could retarget aliases",
+	});
+}
+
+function nodeContainsAnchor(node: Node | null | undefined): boolean {
+	if (!node) return false;
+	if ((isScalar(node) || isMap(node) || isSeq(node)) && Boolean(node.anchor)) return true;
+	if (isMap(node)) {
+		return node.items.some((pair) =>
+			nodeContainsAnchor(pair.key as Node | null | undefined)
+			|| nodeContainsAnchor(pair.value as Node | null | undefined));
+	}
+	if (isSeq(node)) {
+		return node.items.some((item) => nodeContainsAnchor(item as Node | null | undefined));
+	}
+	return false;
+}
+
+function assertYamlOperationPaths(op: DataOperation): void {
+	const paths = op.type === "insert-child"
+		? [op.parentPath, ...(op.referencePath ? [op.referencePath] : [])]
+		: [op.path];
+	for (const path of paths) {
+		if (path.format !== "yaml") throw new Error("YAML operations require YAML paths");
+		if (path.segments.some((segment) => segment.type === "document")) {
+			throw new Error("YAML operations do not accept document path segments");
+		}
+	}
+}
+
+function hasIncompatibleScalarTag(node: Scalar, value: unknown): boolean {
+	if (!node.tag) return false;
+	switch (node.tag) {
+		case "!!str":
+		case "tag:yaml.org,2002:str":
+			return typeof value !== "string";
+		case "!!int":
+		case "tag:yaml.org,2002:int":
+			return typeof value !== "number" || !Number.isFinite(value) || !Number.isInteger(value);
+		case "!!float":
+		case "tag:yaml.org,2002:float":
+			return typeof value !== "number";
+		case "!!bool":
+		case "tag:yaml.org,2002:bool":
+			return typeof value !== "boolean";
+		case "!!null":
+		case "tag:yaml.org,2002:null":
+			return value !== null;
+		case "!!timestamp":
+		case "tag:yaml.org,2002:timestamp":
+			return !(value instanceof Date);
+		default:
+			return classifyValue(node.value) !== classifyValue(value);
+	}
+}
+
+function assertValidSequenceIndex(seq: YAMLSeq, index: number): void {
+	if (!Number.isInteger(index) || index < 0 || index >= seq.items.length) {
+		throw new Error(`Sequence index ${index} is out of range`);
+	}
+}
+
+function assertValidYamlPath(doc: Document, segs: (string | number)[]): void {
+	let current = doc.contents;
+	for (const segment of segs) {
+		if (typeof segment === "number") {
+			if (!isSeq(current)) throw new Error("Path/parent type mismatch");
+			assertValidSequenceIndex(current, segment);
+			current = current.items[segment] as Node | null;
+			continue;
+		}
+		if (!isMap(current)) throw new Error("Path/parent type mismatch");
+		const pair = current.items.find((item) => stringifyPairKey(item) === segment);
+		if (!pair) throw new Error(`Key "${segment}" not found`);
+		current = pair.value as Node | null;
+	}
+}
+
+function refuseAliasedAnchorRemoval(
+	doc: Document,
+	removed: Pair | Node | null | undefined,
+	diagnostics: NodeDiagnostic[],
+): void {
+	if (!removed || !hasAliasReferences(doc, removed)) return;
+	diagnostics.push(
+		createDiagnostic({
+			severity: "warning",
+			source: "operation",
+			message: "Cannot remove an anchor that is referenced by an alias",
+		}),
+	);
+	throw new YamlOperationRefusal(
+		"Cannot remove an anchor that is referenced by an alias",
+		{ level: "error", reason: "Removing this anchor would leave an unresolved alias" },
+	);
 }
 
 function resolveSeqInsertIndex(
@@ -582,41 +915,59 @@ function resolveMapInsertIndex(
 }
 
 function hasAliasReferences(doc: Document, removed: Pair | Node): boolean {
-	const removedNode = isPair(removed) ? (removed.value as Node | null) : (removed);
-	if (!removedNode || !(isScalar(removedNode) || isMap(removedNode) || isSeq(removedNode))) return false;
-	const anchor = (removedNode).anchor;
-	if (!anchor) return false;
+	const anchors = new Set<string>();
+	const removedNodes = new Set<Node>();
+	const collectRemoved = (item: Pair | Node | null | undefined): void => {
+		if (!item) return;
+		if (isPair(item)) {
+			collectRemoved(item.key as Node | null | undefined);
+			collectRemoved(item.value as Node | null | undefined);
+			return;
+		}
+		removedNodes.add(item);
+		if ((isScalar(item) || isMap(item) || isSeq(item)) && item.anchor) anchors.add(item.anchor);
+		if (isMap(item)) for (const pair of item.items) collectRemoved(pair);
+		if (isSeq(item)) for (const child of item.items) collectRemoved(child as Node | null | undefined);
+	};
+	collectRemoved(removed);
+	if (anchors.size === 0) return false;
+
 	let found = false;
-	const visit = (n: Node | null | undefined): void => {
-		if (!n || found) return;
-		if (isAlias(n) && n.source === anchor) {
+	const visit = (item: Pair | Node | null | undefined): void => {
+		if (!item || found) return;
+		if (isPair(item)) {
+			visit(item.key as Node | null | undefined);
+			visit(item.value as Node | null | undefined);
+			return;
+		}
+		if (removedNodes.has(item)) return;
+		if (isAlias(item) && anchors.has(item.source)) {
 			found = true;
 			return;
 		}
-		if (isMap(n)) for (const item of n.items) visit(item.value as Node | null | undefined);
-		if (isSeq(n)) for (const child of n.items) visit(child as Node | null | undefined);
+		if (isMap(item)) for (const pair of item.items) visit(pair);
+		if (isSeq(item)) for (const child of item.items) visit(child as Node | null | undefined);
 	};
 	visit(doc.contents);
 	return found;
 }
 
-export function setActiveDocument(document: ParsedDocument, index: number): ParsedDocument {
-	const state = getState(document);
-	if (index < 0 || index >= state.documents.length) return document;
-	return makeParsedDocument({ ...state, activeIndex: index, version: state.version + 1 });
-}
-
 export function addYamlDocument(document: ParsedDocument): ParsedDocument {
+	if (document.treeSupported === false) return document;
 	const state = getState(document);
 	const newDoc = new Document({});
+	if (newDoc.directives) newDoc.directives.docStart = true;
 	const documents = [...state.documents, newDoc];
 	return makeParsedDocument({ documents, activeIndex: documents.length - 1, version: state.version + 1 });
 }
 
 export function removeYamlDocument(document: ParsedDocument, index: number): ParsedDocument {
+	if (document.treeSupported === false) return document;
 	const state = getState(document);
-	if (state.documents.length <= 1) return document;
+	if (state.documents.length <= 1 || index < 0 || index >= state.documents.length) return document;
 	const documents = state.documents.filter((_, i) => i !== index);
-	const activeIndex = Math.min(state.activeIndex, documents.length - 1);
+	const activeIndex = index < state.activeIndex
+		? state.activeIndex - 1
+		: Math.min(state.activeIndex, documents.length - 1);
 	return makeParsedDocument({ documents, activeIndex, version: state.version + 1 });
 }

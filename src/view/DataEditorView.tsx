@@ -1,18 +1,31 @@
-import { FileView, TFile, WorkspaceLeaf } from "obsidian";
+import { FileView, Notice, TFile, WorkspaceLeaf } from "obsidian";
 import { createRoot, type Root } from "react-dom/client";
 import DataEditorApp from "../app/DataEditorApp";
 import type DataEditorPlugin from "../main";
-import { VIEW_TYPE_DATA_EDITOR, detectFormat } from "./viewTypes";
+import type { DataEditorSettings } from "../settings";
+import { VIEW_TYPE_DATA_EDITOR, detectFormat, type DataFormat } from "./viewTypes";
+import { resolveFileSave } from "./fileConflict";
 
 export { VIEW_TYPE_DATA_EDITOR } from "./viewTypes";
+
+interface LoadedDataFile {
+	file: TFile;
+	source: string;
+	baseline: string;
+	format: DataFormat;
+}
 
 export class DataEditorView extends FileView {
 	private root: Root | null = null;
 	private plugin: DataEditorPlugin;
+	private loadedDataFile: LoadedDataFile | null = null;
+	private loadGeneration = 0;
+	private prepareUnload: (() => Promise<void>) | null = null;
 
 	constructor(leaf: WorkspaceLeaf, plugin: DataEditorPlugin) {
 		super(leaf);
 		this.plugin = plugin;
+		this.register(this.plugin.subscribeToSettings((settings) => this.renderCurrentFile(settings)));
 	}
 
 	getViewType(): string {
@@ -28,34 +41,56 @@ export class DataEditorView extends FileView {
 	}
 
 	async onLoadFile(file: TFile): Promise<void> {
-		const content = await this.app.vault.read(file);
-		const format = detectFormat(file.extension);
+		const generation = ++this.loadGeneration;
+		await this.prepareCurrentSessionForUnload();
+		if (generation !== this.loadGeneration) return;
+		let content: string;
+		try {
+			content = await this.app.vault.read(file);
+		} catch (error) {
+			if (generation !== this.loadGeneration) return;
+			throw error;
+		}
+		if (generation !== this.loadGeneration) return;
+
+		this.loadedDataFile = {
+			file,
+			source: content,
+			baseline: content,
+			format: detectFormat(file.extension),
+		};
 
 		const container = this.contentEl;
 		this.unmountRoot();
 		container.empty();
 		container.addClasses(["data-editor-view"]);
 
-		const loadVaultFile = async (path: string): Promise<string> => {
-			return await this.app.vault.adapter.read(path);
-		};
-
 		this.root = createRoot(container);
-		this.root.render(
-			<DataEditorApp
-				initialSource={content}
-				format={format}
-				filePath={file.path}
-				settings={this.plugin.settings}
-				loadVaultFile={loadVaultFile}
-				onSave={(text) => this.saveToDisk(file, text)}
-			/>,
-		);
+		this.renderCurrentFile(this.plugin.getSettingsSnapshot());
 	}
 
-	onUnloadFile(_file: TFile): Promise<void> {
+	async onUnloadFile(_file: TFile): Promise<void> {
+		this.loadGeneration += 1;
+		await this.prepareCurrentSessionForUnload();
+		this.loadedDataFile = null;
 		this.unmountRoot();
-		return Promise.resolve();
+	}
+
+	private renderCurrentFile(settings: DataEditorSettings): void {
+		if (!this.root || !this.loadedDataFile) return;
+		const session = this.loadedDataFile;
+		const { file, format, source } = session;
+		this.root.render(
+			<DataEditorApp
+				initialSource={source}
+				format={format}
+				filePath={file.path}
+				settings={settings}
+				loadVaultFile={this.loadVaultFile}
+				onSave={(text) => this.saveToDisk(session, text)}
+				onPrepareUnload={this.setPrepareUnload}
+			/>,
+		);
 	}
 
 	private unmountRoot(): void {
@@ -65,7 +100,30 @@ export class DataEditorView extends FileView {
 		}
 	}
 
-	private async saveToDisk(file: TFile, content: string): Promise<void> {
-		await this.app.vault.modify(file, content);
+	private async saveToDisk(session: LoadedDataFile, content: string): Promise<void> {
+		await this.app.vault.process(session.file, (currentDiskSource) => {
+			const resolution = resolveFileSave(session.baseline, currentDiskSource, content);
+			return resolution === "write" ? content : currentDiskSource;
+		});
+		session.baseline = content;
 	}
+
+	private setPrepareUnload = (prepare: (() => Promise<void>) | null): void => {
+		this.prepareUnload = prepare;
+	};
+
+	private async prepareCurrentSessionForUnload(): Promise<void> {
+		const prepare = this.prepareUnload;
+		if (!prepare) return;
+		try {
+			await prepare();
+		} catch (error) {
+			const detail = error instanceof Error ? error.message : String(error);
+			new Notice(`Data Editor could not save before closing: ${detail}`);
+		}
+	}
+
+	private loadVaultFile = async (path: string): Promise<string> => {
+		return await this.app.vault.adapter.read(path);
+	};
 }

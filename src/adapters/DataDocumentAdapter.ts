@@ -7,6 +7,8 @@ import type { NodeDiagnostic } from "../model/diagnostics";
 export interface ParsedDocument {
 	format: DataFormat;
 	value: unknown;
+	/** False when a valid format construct cannot be represented by DataPath. */
+	treeSupported?: boolean;
 	raw?: unknown;
 	documentCount?: number;
 	activeDocumentIndex?: number;
@@ -40,8 +42,14 @@ export interface OperationResult {
 export interface DataDocumentAdapter {
 	format: DataFormat;
 	parse(source: string): ParseResult;
+	/** Select one logical Document from a parsed file without mutating the input. */
+	selectDocument(document: ParsedDocument, index: number): ParsedDocument;
 	serialize(document: ParsedDocument, options: SerializeOptions): SerializeResult;
 	buildTree(document: ParsedDocument, expanded: Set<string>): TreeNode[];
 	getValue(document: ParsedDocument, path: DataPath): unknown;
+	/**
+	 * Return an updated Document while leaving the input unchanged. This makes a
+	 * refused or cancelled lossy Operation safe to discard without reparsing.
+	 */
 	applyOperation(document: ParsedDocument, operation: DataOperation): OperationResult;
 }

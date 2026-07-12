@@ -40,6 +40,7 @@ export default function PendingRootEditor({ rootType, onMaterialize, onCancel }:
 						className="data-editor-scalar-input"
 						type="text"
 						placeholder="key"
+						aria-label="First object key"
 						value={keyDraft}
 						onChange={(e) => setKeyDraft(e.target.value)}
 						onKeyDown={(e) => {

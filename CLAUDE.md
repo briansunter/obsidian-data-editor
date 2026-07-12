@@ -11,9 +11,15 @@ Obsidian community plugin (`id: data-editor`) that registers a custom `FileView`
 ```bash
 bun install                        # install (or: npm install --legacy-peer-deps — Obsidian's CodeMirror peer ranges conflict; package.json overrides resolve it)
 bun run dev                        # esbuild watch → writes main.js to repo root
-bun run build                      # tsc -noEmit (full type check) + production esbuild bundle
+bun run typecheck                  # strict source type check
+bun run typecheck:tooling          # strict type check for tests and Bun scripts
+bun run build                      # source type check + production esbuild bundle
 bun run lint                       # eslint . using eslint-plugin-obsidianmd
-bun scripts/smoke.ts               # run the smoke-test script (the only test harness — no jest/vitest)
+bun test                           # Bun unit and component test suite
+bun run test:coverage              # Bun test suite with coverage
+bun run smoke                      # adapter contract smoke tests
+bun run validate:release           # validate release metadata and a built main.js
+bun run check                      # full local CI gate
 bun run dev:vault                  # watch + sync main.js / manifest.json / styles.css into a real Obsidian vault
 ```
 
@@ -47,7 +53,7 @@ Three layers, with a strict dependency direction (`view` → `app` → `componen
 
 This is the core abstraction — understand it before changing edit behavior.
 
-- `DataDocumentAdapter` (`adapters/DataDocumentAdapter.ts`) is the interface every format implements: `parse(source) → ParseResult`, `serialize(doc, opts)`, `buildTree(doc, expanded) → TreeNode[]`, `getValue(doc, path)`, `applyOperation(doc, op) → OperationResult`. The React layer talks only to this interface — `pickAdapter(format)` in `DataEditorApp` selects between `jsonAdapter` and `yamlAdapter`.
+- `DataDocumentAdapter` (`adapters/DataDocumentAdapter.ts`) is the interface every format implements: `parse(source) → ParseResult`, `selectDocument(doc, index)`, `serialize(doc, opts)`, `buildTree(doc, expanded) → TreeNode[]`, `getValue(doc, path)`, `applyOperation(doc, op) → OperationResult`. The React layer talks only to this interface — `pickAdapter(format)` in `DataEditorApp` selects between `jsonAdapter` and `yamlAdapter`.
 - `model/path.ts` defines `DataPath` (a list of `key | index | document` segments) plus canonical-id, JSON-pointer, and dot-path encodings. **`pathToCanonicalId` URL-encodes keys** so a literal key `"a/k:b"` cannot collide with the nested path `a → b` — preserve this when adding new segment types.
 - `model/operations.ts` defines the closed set of `DataOperation` variants (`set-value`, `rename-key`, `insert-child`, `delete-node`, `duplicate-node`, `move-node`, `convert-node`). Both adapters must handle every variant.
 - `model/tree.ts` flattens a value into the `TreeNode[]` rendered by `TreePane`. Adapters may add `metadata` (anchor/alias/tag/comment badges) per row.
@@ -56,8 +62,9 @@ This is the core abstraction — understand it before changing edit behavior.
 ### Adapter specifics
 
 - **`jsonAdapter`** treats the parsed document as plain JS values (`structuredClone` for immutable updates). Serialization honors `jsonIndent`, `jsonTrailingNewline`, and `jsonSortKeysOnFormat`.
-- **`yamlAdapter`** uses the `yaml` package's `Document` AST and **mutates it in place** to preserve comments, anchors, aliases, tags, and multi-document layout. `ParsedDocument.raw` carries the `YamlState` (documents array + active index + version). Multi-doc files are exposed via `documentCount` / `activeDocumentIndex` and `setActiveDocument(doc, i)`.
-- **Lossy YAML edits** return `lossiness: { level, reason }` on the `OperationResult`. `DataEditorApp` shows a `window.confirm` and, if rejected, **bumps `parseEpoch`** to force a fresh re-parse from the unchanged source string — this is how the in-place AST mutation gets discarded. Don't try to "rollback" the AST in the adapter; rely on this mechanism.
+- **`yamlAdapter`** uses the `yaml` package's `Document` AST and mutates a **clone of the active AST document** to preserve comments, anchors, aliases, tags, and multi-document layout. `ParsedDocument.raw` carries the `YamlState` (documents array + active index + version). Multi-doc files are exposed through `documentCount` / `activeDocumentIndex` and the Adapter's `selectDocument(doc, i)` interface.
+- **Adapter Operations are immutable at the boundary**: `applyOperation` must leave its input `ParsedDocument` unchanged and return a candidate Document. Lossy YAML Operations return `lossiness: { level, reason }`; `DataEditorApp` shows a `window.confirm` and discards the candidate if rejected.
+- **Source-only YAML is an intentional capability boundary**: when valid YAML cannot be represented unambiguously by `DataPath`, `ParsedDocument.treeSupported` is false, the original stream is byte-preserved, and the UI keeps source mode available instead of approximating semantics.
 
 ### Schema validation (`src/schema/`)
 
@@ -75,7 +82,7 @@ This is the core abstraction — understand it before changing edit behavior.
 
 ## Testing
 
-There is no Jest/Vitest setup. `scripts/smoke.ts` is a hand-rolled assertion script that exercises the adapter contract (parse → operation → serialize round-trips, comment/anchor preservation, path-id collision, sort-keys-on-format). Run it with `bun scripts/smoke.ts`. When changing adapter or path/operation behavior, add a case here.
+Tests use Bun's test runner. Run `bun test` for unit/component coverage, `bun run smoke` for adapter contract smoke checks, or `bun run check` for the complete build, source/tooling typechecks, release validation, lint, tests, and smoke gate.
 
 ## Agent skills
 

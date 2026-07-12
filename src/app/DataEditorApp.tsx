@@ -3,18 +3,15 @@ import type { DataEditorSettings, ViewMode } from "../settings";
 import type { DataFormat } from "../view/viewTypes";
 import { useAutoSave } from "./useAutoSave";
 import { jsonAdapter } from "../adapters/jsonAdapter";
-import { yamlAdapter, setActiveDocument } from "../adapters/yamlAdapter";
+import { yamlAdapter } from "../adapters/yamlAdapter";
 import type { DataDocumentAdapter, ParsedDocument, SerializeOptions } from "../adapters/DataDocumentAdapter";
 import {
-	pathAppend,
-	pathRoot,
 	pathToCanonicalId,
 	pathToJsonPointer,
 	pathToDotPath,
 	ROOT_ID,
-	type DataPath,
 } from "../model/path";
-import { classifyValue, valuePreview, type TreeNode } from "../model/tree";
+import type { TreeNode } from "../model/tree";
 import type { DataOperation, StructuredValue, StructuredValueType } from "../model/operations";
 import Toolbar from "../components/Toolbar";
 import TreePane from "../components/TreePane";
@@ -30,6 +27,18 @@ import {
 import { compileSchema, validateAgainstSchema } from "../schema/ajvValidator";
 import type { ValidateFunction } from "ajv";
 import type { NodeDiagnostic } from "../model/diagnostics";
+import {
+	prepareDocumentOperation,
+	prepareDocumentSerialization,
+} from "./documentOperations";
+import {
+	allExpandedIds,
+	defaultExpandedIds,
+	EMPTY_SEARCH,
+	findSearchMatches,
+	uniqueObjectKey,
+	type SearchResult,
+} from "./treeState";
 
 interface DataEditorAppProps {
 	initialSource: string;
@@ -38,92 +47,13 @@ interface DataEditorAppProps {
 	settings: DataEditorSettings;
 	loadVaultFile?: (path: string) => Promise<string>;
 	onSave: (text: string) => Promise<void>;
+	onPrepareUnload?: (prepare: (() => Promise<void>) | null) => void;
 }
-
-interface SearchResult {
-	keyIds: Set<string>;
-	valueIds: Set<string>;
-	orderedIds: string[];
-	ancestors: Set<string>;
-}
-
-const EMPTY_SEARCH: SearchResult = {
-	keyIds: new Set(),
-	valueIds: new Set(),
-	orderedIds: [],
-	ancestors: new Set(),
-};
 
 function pickAdapter(format: DataFormat): DataDocumentAdapter | null {
 	if (format === "json") return jsonAdapter;
 	if (format === "yaml") return yamlAdapter;
 	return null;
-}
-
-function defaultExpandedIds(value: unknown, format: DataFormat, depth: number): Set<string> {
-	const ids = new Set<string>([ROOT_ID]);
-	const visit = (v: unknown, path: DataPath, d: number): void => {
-		if (d >= depth) return;
-		const vt = classifyValue(v);
-		if (vt !== "object" && vt !== "array") return;
-		ids.add(pathToCanonicalId(path));
-		if (vt === "array") {
-			(v as unknown[]).forEach((child, i) =>
-				visit(child, pathAppend(path, { type: "index", index: i }), d + 1),
-			);
-		} else {
-			for (const [k, child] of Object.entries(v as Record<string, unknown>)) {
-				visit(child, pathAppend(path, { type: "key", key: k }), d + 1);
-			}
-		}
-	};
-	visit(value, pathRoot(format), 0);
-	return ids;
-}
-
-function findSearchMatches(value: unknown, format: DataFormat, query: string): SearchResult {
-	if (query.trim() === "") return EMPTY_SEARCH;
-	const q = query.toLowerCase();
-	const keyIds = new Set<string>();
-	const valueIds = new Set<string>();
-	const orderedIds: string[] = [];
-	const ancestors = new Set<string>();
-
-	const visit = (v: unknown, path: DataPath, key: string | null, ancestorIds: string[]): void => {
-		const id = pathToCanonicalId(path);
-		const vt = classifyValue(v);
-		const isLeaf = vt !== "object" && vt !== "array";
-		const keyHit = key !== null && key.toLowerCase().includes(q);
-		const pathStr = pathToJsonPointer(path).toLowerCase();
-		const pathHit = pathStr.length > 0 && pathStr.includes(q);
-		const valueHit = isLeaf && valuePreview(v, vt).toLowerCase().includes(q);
-		if (keyHit || pathHit) keyIds.add(id);
-		if (valueHit) valueIds.add(id);
-		if (keyHit || valueHit || pathHit) {
-			orderedIds.push(id);
-			for (const a of ancestorIds) ancestors.add(a);
-		}
-		if (vt === "array") {
-			const nextAncestors = ancestorIds.concat(id);
-			(v as unknown[]).forEach((child, i) =>
-				visit(child, pathAppend(path, { type: "index", index: i }), null, nextAncestors),
-			);
-		} else if (vt === "object") {
-			const nextAncestors = ancestorIds.concat(id);
-			for (const [k, child] of Object.entries(v as Record<string, unknown>)) {
-				visit(child, pathAppend(path, { type: "key", key: k }), k, nextAncestors);
-			}
-		}
-	};
-	visit(value, pathRoot(format), null, []);
-	return { keyIds, valueIds, orderedIds, ancestors };
-}
-
-function uniqueObjectKey(parent: Record<string, unknown>, base: string): string {
-	if (!Object.prototype.hasOwnProperty.call(parent, base)) return base;
-	let i = 2;
-	while (Object.prototype.hasOwnProperty.call(parent, `${base}${i}`)) i += 1;
-	return `${base}${i}`;
 }
 
 export default function DataEditorApp({
@@ -133,6 +63,7 @@ export default function DataEditorApp({
 	settings,
 	loadVaultFile,
 	onSave,
+	onPrepareUnload,
 }: DataEditorAppProps) {
 	const adapter = useMemo(() => pickAdapter(format), [format]);
 
@@ -149,7 +80,6 @@ export default function DataEditorApp({
 	const [source, setSource] = useState(initialSource);
 	const [savedSource, setSavedSource] = useState(initialSource);
 	const [activeDocIndex, setActiveDocIndex] = useState(0);
-	const [parseEpoch, setParseEpoch] = useState(0);
 	const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set([ROOT_ID]));
 	const [selectedId, setSelectedId] = useState<string | null>(null);
 	const [searchQuery, setSearchQuery] = useState("");
@@ -157,15 +87,26 @@ export default function DataEditorApp({
 	const [undoStack, setUndoStack] = useState<string[]>([]);
 	const [redoStack, setRedoStack] = useState<string[]>([]);
 	const [lastError, setLastError] = useState<string | null>(null);
+	const [saveError, setSaveError] = useState<string | null>(null);
+	const [operationDiagnostics, setOperationDiagnostics] = useState<NodeDiagnostic[]>([]);
+	const [sourceRevealRequest, setSourceRevealRequest] = useState<{
+		id: number;
+		location: NonNullable<NodeDiagnostic["location"]>;
+	} | null>(null);
+	const nextRevealRequestId = useRef(0);
 	const [pendingRootType, setPendingRootType] = useState<"object" | "array" | null>(null);
 	const initializedExpanded = useRef(false);
 
-	const { scheduleSave, saveNow, cancel } = useAutoSave({
+	const { scheduleSave, saveNow, cancel, flush } = useAutoSave({
 		enabled: settings.autoSave,
 		delayMs: settings.autoSaveDelay,
 		onSave: async (text) => {
 			await onSave(text);
 			setSavedSource(text);
+			setSaveError(null);
+		},
+		onError: (error) => {
+			setSaveError(`Save failed: ${error instanceof Error ? error.message : String(error)}`);
 		},
 	});
 
@@ -177,6 +118,9 @@ export default function DataEditorApp({
 		setUndoStack([]);
 		setRedoStack([]);
 		setLastError(null);
+		setSaveError(null);
+		setOperationDiagnostics([]);
+		setSourceRevealRequest(null);
 		setActiveDocIndex(0);
 		setPendingRootType(null);
 		initializedExpanded.current = false;
@@ -185,21 +129,35 @@ export default function DataEditorApp({
 
 	const parseResult = useMemo(() => {
 		if (!adapter) return null;
-		// parseEpoch is included so we can force a fresh parse (discarding any
-		// in-place AST mutations that were rejected by the lossy confirm).
-		void parseEpoch;
 		const result = adapter.parse(source);
-		if (result.document && result.document.format === "yaml" && activeDocIndex !== 0) {
-			return { ...result, document: setActiveDocument(result.document, activeDocIndex) };
+		if (result.document && activeDocIndex !== 0) {
+			return { ...result, document: adapter.selectDocument(result.document, activeDocIndex) };
 		}
 		return result;
-	}, [adapter, source, activeDocIndex, parseEpoch]);
+	}, [adapter, source, activeDocIndex]);
 	const document: ParsedDocument | null = parseResult?.document ?? null;
 	const parseOk = parseResult?.ok ?? false;
 	const parseError = !parseResult?.ok ? parseResult?.diagnostics[0]?.message ?? null : null;
-	const canTree = adapter !== null && parseOk;
+	const canTree = adapter !== null && parseOk && document?.treeSupported !== false;
 	const dirty = source !== savedSource;
 	const canSave = parseOk || settings.allowSavingInvalidSource;
+	const prepareUnload = useCallback(async () => {
+		await flush();
+		if (source === savedSource) return;
+		if (!canSave) {
+			throw new Error("Unsaved source is invalid and saving invalid source is disabled");
+		}
+		await onSave(source);
+	}, [canSave, flush, onSave, savedSource, source]);
+
+	useEffect(() => {
+		onPrepareUnload?.(prepareUnload);
+		return () => onPrepareUnload?.(null);
+	}, [onPrepareUnload, prepareUnload]);
+
+	useEffect(() => {
+		if (!canSave) cancel();
+	}, [canSave, cancel]);
 
 	useEffect(() => {
 		if (initializedExpanded.current) return;
@@ -208,9 +166,14 @@ export default function DataEditorApp({
 		setExpandedIds(defaultExpandedIds(document.value, format, settings.defaultExpandDepth));
 	}, [document, canTree, format, settings.defaultExpandDepth]);
 
+	const searchRows = useMemo<TreeNode[]>(() => {
+		if (!adapter || !document || !canTree || searchQuery.trim() === "") return [];
+		return adapter.buildTree(document, allExpandedIds(document.value, format));
+	}, [adapter, canTree, document, format, searchQuery]);
+
 	const search = useMemo<SearchResult>(
-		() => (document ? findSearchMatches(document.value, format, searchQuery) : EMPTY_SEARCH),
-		[document, format, searchQuery],
+		() => (searchRows.length > 0 ? findSearchMatches(searchRows, searchQuery) : EMPTY_SEARCH),
+		[searchRows, searchQuery],
 	);
 
 	useEffect(() => {
@@ -241,6 +204,12 @@ export default function DataEditorApp({
 		[adapter, document, expandedIds],
 	);
 
+	useEffect(() => {
+		if (selectedId !== null && !rows.some((row) => row.id === selectedId)) {
+			setSelectedId(null);
+		}
+	}, [rows, selectedId]);
+
 	const currentMatchId = search.orderedIds[searchIndex] ?? null;
 
 	const getValueAt = useCallback(
@@ -254,48 +223,65 @@ export default function DataEditorApp({
 				setLastError("Cannot edit: parse error");
 				return;
 			}
-			const result = adapter.applyOperation(document, op);
-			if (!result.ok) {
-				setLastError(result.reason ?? "Operation failed");
+			const prepared = prepareDocumentOperation({
+				adapter,
+				document,
+				operation: op,
+				serializeOptions,
+			});
+			if (!prepared.ok) {
+				setOperationDiagnostics(prepared.diagnostics);
+				setLastError(prepared.reason);
 				return;
 			}
-			if (result.lossiness && format === "yaml" && settings.yamlConfirmLossy) {
+			if (prepared.lossiness?.level === "error") {
+				setOperationDiagnostics(prepared.diagnostics);
+				setLastError(prepared.lossiness.reason);
+				return;
+			}
+			if (prepared.lossiness && format === "yaml" && settings.yamlConfirmLossy) {
 				// eslint-disable-next-line no-alert
 				const proceed = window.confirm(
-					`This YAML edit may not preserve formatting:\n\n${result.lossiness.reason}\n\nApply anyway?`,
+					`This YAML edit may not preserve formatting:\n\n${prepared.lossiness.reason}\n\nApply anyway?`,
 				);
 				if (!proceed) {
-					// The adapter mutated the parsed AST in place. Bumping parseEpoch
-					// forces useMemo to re-parse from the (unchanged) source, discarding
-					// the mutated AST.
-					setParseEpoch((e) => e + 1);
 					return;
 				}
 			}
-			const { text } = adapter.serialize(result.document, serializeOptions);
+			if (prepared.text === source) {
+				setOperationDiagnostics(prepared.diagnostics);
+				setLastError(null);
+				return;
+			}
 			setUndoStack((prev) => [...prev, source]);
 			setRedoStack([]);
-			setSource(text);
+			setSource(prepared.text);
+			setOperationDiagnostics(prepared.diagnostics);
 			setLastError(null);
-			scheduleSave(text);
+			scheduleSave(prepared.text);
 		},
 		[adapter, document, format, serializeOptions, source, scheduleSave, settings.yamlConfirmLossy],
+	);
+
+	const scheduleIfSavable = useCallback(
+		(next: string) => {
+			if (!adapter) return;
+			const result = adapter.parse(next);
+			if (result.ok || settings.allowSavingInvalidSource) scheduleSave(next);
+			else cancel();
+		},
+		[adapter, cancel, scheduleSave, settings.allowSavingInvalidSource],
 	);
 
 	const handleSourceChange = useCallback(
 		(next: string) => {
 			setSource(next);
-			if (!adapter) return;
-			// Don't auto-save while the source has parse errors unless explicitly allowed.
-			// Otherwise the debounced save would overwrite the file with broken content.
-			const result = adapter.parse(next);
-			if (result.ok || settings.allowSavingInvalidSource) {
-				scheduleSave(next);
-			} else {
-				cancel();
-			}
+			setRedoStack([]);
+			setOperationDiagnostics([]);
+			setLastError(null);
+			scheduleIfSavable(next);
 		},
-		[adapter, cancel, scheduleSave, settings.allowSavingInvalidSource],
+		[scheduleIfSavable],
 	);
 
 	const handleSaveNow = useCallback(() => {
@@ -304,44 +290,30 @@ export default function DataEditorApp({
 	}, [canSave, saveNow, source]);
 
 	const handleUndo = useCallback(() => {
-		setUndoStack((prev) => {
-			if (prev.length === 0) return prev;
-			const popped = prev[prev.length - 1] ?? "";
-			setRedoStack((r) => [...r, source]);
-			setSource(popped);
-			scheduleSave(popped);
-			return prev.slice(0, -1);
-		});
-	}, [source, scheduleSave]);
+		if (undoStack.length === 0) return;
+		const popped = undoStack[undoStack.length - 1] ?? "";
+		setUndoStack(undoStack.slice(0, -1));
+		setRedoStack((previous) => [...previous, source]);
+		setSource(popped);
+		setOperationDiagnostics([]);
+		setLastError(null);
+		scheduleIfSavable(popped);
+	}, [source, scheduleIfSavable, undoStack]);
 
 	const handleRedo = useCallback(() => {
-		setRedoStack((prev) => {
-			if (prev.length === 0) return prev;
-			const popped = prev[prev.length - 1] ?? "";
-			setUndoStack((u) => [...u, source]);
-			setSource(popped);
-			scheduleSave(popped);
-			return prev.slice(0, -1);
-		});
-	}, [source, scheduleSave]);
+		if (redoStack.length === 0) return;
+		const popped = redoStack[redoStack.length - 1] ?? "";
+		setRedoStack(redoStack.slice(0, -1));
+		setUndoStack((previous) => [...previous, source]);
+		setSource(popped);
+		setOperationDiagnostics([]);
+		setLastError(null);
+		scheduleIfSavable(popped);
+	}, [redoStack, source, scheduleIfSavable]);
 
 	const handleExpandAll = useCallback(() => {
 		if (!document) return;
-		const ids = new Set<string>([ROOT_ID]);
-		const visit = (v: unknown, path: DataPath): void => {
-			const vt = classifyValue(v);
-			if (vt !== "object" && vt !== "array") return;
-			ids.add(pathToCanonicalId(path));
-			if (vt === "array") {
-				(v as unknown[]).forEach((child, i) => visit(child, pathAppend(path, { type: "index", index: i })));
-			} else {
-				for (const [k, child] of Object.entries(v as Record<string, unknown>)) {
-					visit(child, pathAppend(path, { type: "key", key: k }));
-				}
-			}
-		};
-		visit(document.value, pathRoot(format));
-		setExpandedIds(ids);
+		setExpandedIds(allExpandedIds(document.value, format));
 	}, [document, format]);
 
 	const handleCollapseAll = useCallback(() => {
@@ -489,10 +461,6 @@ export default function DataEditorApp({
 		[canTree],
 	);
 
-	useEffect(() => {
-		if ((mode === "tree" || mode === "split") && !canTree) setMode("source");
-	}, [mode, canTree]);
-
 	const parserDiagnostics = useMemo<NodeDiagnostic[]>(
 		() => (parseResult?.diagnostics ?? []).filter((d) => d.source === "parser"),
 		[parseResult],
@@ -506,12 +474,19 @@ export default function DataEditorApp({
 
 	const handleFormat = useCallback(() => {
 		if (!adapter || !document) return;
-		const { text } = adapter.serialize(document, serializeOptions);
-		if (text === source) return;
+		const prepared = prepareDocumentSerialization({ adapter, document, serializeOptions });
+		if (!prepared.ok) {
+			setOperationDiagnostics(prepared.diagnostics);
+			setLastError(prepared.reason);
+			return;
+		}
+		if (prepared.text === source) return;
 		setUndoStack((prev) => [...prev, source]);
 		setRedoStack([]);
-		setSource(text);
-		scheduleSave(text);
+		setSource(prepared.text);
+		setOperationDiagnostics(prepared.diagnostics);
+		setLastError(null);
+		scheduleSave(prepared.text);
 	}, [adapter, document, serializeOptions, source, scheduleSave]);
 
 	const documentCount = parseResult?.document?.documentCount ?? 1;
@@ -535,6 +510,10 @@ export default function DataEditorApp({
 			setSchemaError(null);
 			return;
 		}
+		// Do not validate against the previous Mapping while the replacement
+		// schema is still loading.
+		setSchemaValidator(null);
+		setSchemaError(null);
 		let cancelled = false;
 		void (async () => {
 			try {
@@ -560,13 +539,13 @@ export default function DataEditorApp({
 	}, [settings.schemaValidationEnabled, settings.schemaMappingsRaw, filePath, loadVaultFile]);
 
 	const schemaDiagnostics = useMemo<NodeDiagnostic[]>(() => {
-		if (!schemaValidator || !document) return [];
+		if (!schemaValidator || !document || document.treeSupported === false) return [];
 		return validateAgainstSchema(schemaValidator, document.value, format);
 	}, [schemaValidator, document, format]);
 
 	const allDiagnostics = useMemo<NodeDiagnostic[]>(
-		() => [...(parseResult?.diagnostics ?? []), ...schemaDiagnostics],
-		[parseResult, schemaDiagnostics],
+		() => [...(parseResult?.diagnostics ?? []), ...operationDiagnostics, ...schemaDiagnostics],
+		[parseResult, operationDiagnostics, schemaDiagnostics],
 	);
 
 	const diagnosticsByPathId = useMemo(() => {
@@ -585,6 +564,12 @@ export default function DataEditorApp({
 	const statusMessage = parseOk
 		? `Valid ${formatLabel}`
 		: `Parse error: ${parseError ?? "unknown"}`;
+	const statusHasError =
+		!parseOk ||
+		lastError !== null ||
+		saveError !== null ||
+		schemaError !== null ||
+		allDiagnostics.some((diagnostic) => diagnostic.severity === "error");
 	const largeFile = source.length > settings.largeFileWarningBytes;
 	const isEmptyDocument =
 		canTree &&
@@ -646,8 +631,9 @@ export default function DataEditorApp({
 				searchIndex={searchIndex}
 				documentCount={documentCount}
 				activeDocIndex={activeDocIndex}
-				onActiveDocChange={(i) => {
+					onActiveDocChange={(i) => {
 					setActiveDocIndex(i);
+					setSearchIndex(0);
 					setExpandedIds(new Set([ROOT_ID]));
 					setSelectedId(null);
 					initializedExpanded.current = false;
@@ -665,7 +651,7 @@ export default function DataEditorApp({
 				onRedo={handleRedo}
 				onSaveNow={handleSaveNow}
 				onFormat={handleFormat}
-				canFormat={parseOk && document !== null}
+				canFormat={parseOk && document !== null && document.treeSupported !== false}
 			/>
 			<div className={`data-editor-body data-editor-body-${mode}`}>
 				{(mode === "tree" || mode === "split") && canTree && isEmptyDocument && pendingRootType === null && (
@@ -683,11 +669,7 @@ export default function DataEditorApp({
 					</div>
 				)}
 				{(mode === "tree" || mode === "split") && canTree && !isEmptyDocument && (
-					<div
-						className="data-editor-tree-wrapper"
-						tabIndex={0}
-						onKeyDown={handleTreeKeyDown}
-					>
+					<div className="data-editor-tree-wrapper">
 						<TreePane
 							rows={rows}
 							selectedId={selectedId}
@@ -709,10 +691,11 @@ export default function DataEditorApp({
 							onMoveDown={handleMoveDown}
 							onCopyPath={handleCopyPath}
 							onConvertType={handleConvertType}
+							onKeyDown={handleTreeKeyDown}
 						/>
 					</div>
 				)}
-				{(mode === "source" || mode === "split") && (
+				{(mode === "source" || mode === "split" || !canTree) && (
 					<div className="data-editor-source-wrapper">
 						<CodeMirrorSource
 							value={source}
@@ -721,14 +704,22 @@ export default function DataEditorApp({
 							lineWrapping={settings.sourceWrap}
 							diagnostics={parserDiagnostics}
 							onChange={handleSourceChange}
+							revealRequest={sourceRevealRequest}
 						/>
 					</div>
 				)}
 			</div>
-			<DiagnosticsPanel
+				<DiagnosticsPanel
 				diagnostics={allDiagnostics}
 				onSelect={(d) => {
+					if (d.location) {
+						nextRevealRequestId.current += 1;
+						setSourceRevealRequest({ id: nextRevealRequestId.current, location: d.location });
+						setMode("source");
+						return;
+					}
 					if (!d.path) return;
+					if (mode === "source" && canTree) setMode("tree");
 					const id = pathToCanonicalId(d.path);
 					const ancestors: string[] = [ROOT_ID];
 					for (let i = 1; i < d.path.segments.length; i++) {
@@ -744,9 +735,9 @@ export default function DataEditorApp({
 					setSelectedId(id);
 				}}
 			/>
-			<div className={`data-editor-status-bar${parseOk ? "" : " data-editor-status-bar-error"}`}>
-				<span>
-					{lastError ?? schemaError ?? statusMessage}
+			<div className={`data-editor-status-bar${statusHasError ? " data-editor-status-bar-error" : ""}`}>
+				<span role="status" aria-live="polite">
+					{lastError ?? saveError ?? schemaError ?? statusMessage}
 					{allDiagnostics.length > 0 && ` · ${allDiagnostics.length} diagnostic${allDiagnostics.length === 1 ? "" : "s"}`}
 					{largeFile && ` · large file (${Math.round(source.length / 1024)}KB)`}
 				</span>

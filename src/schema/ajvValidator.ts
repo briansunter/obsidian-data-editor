@@ -5,7 +5,8 @@ import type { DataFormat } from "../view/viewTypes";
 import type { DataPath, DataPathSegment } from "../model/path";
 
 interface CacheEntry {
-	hash: string;
+	schemaText: string;
+	schemaId: string | undefined;
 	validator: ValidateFunction;
 }
 
@@ -25,22 +26,23 @@ export function clearSchemaCache(): void {
 	ajv = null;
 }
 
-function hashString(s: string): string {
-	let h = 5381;
-	for (let i = 0; i < s.length; i++) {
-		h = (h * 33) ^ s.charCodeAt(i);
-	}
-	return h.toString(36);
-}
-
 export function compileSchema(schemaPath: string, schemaText: string): ValidateFunction | null {
 	try {
-		const hash = hashString(schemaText);
 		const existing = validatorCache.get(schemaPath);
-		if (existing && existing.hash === hash) return existing.validator;
 		const schema = JSON.parse(schemaText) as Record<string, unknown>;
-		const validator = getAjv().compile(schema);
-		validatorCache.set(schemaPath, { hash, validator });
+		if (existing?.schemaText === schemaText) return existing.validator;
+
+		const instance = getAjv();
+		if (existing?.schemaId && instance.getSchema(existing.schemaId) === existing.validator) {
+			instance.removeSchema(existing.schemaId);
+		}
+
+		const validator = instance.compile(schema);
+		validatorCache.set(schemaPath, {
+			schemaText,
+			schemaId: typeof schema.$id === "string" ? schema.$id : undefined,
+			validator,
+		});
 		return validator;
 	} catch (error) {
 		console.warn("Data Editor: schema compile failed", error);
@@ -53,13 +55,23 @@ export function validateAgainstSchema(
 	data: unknown,
 	format: DataFormat,
 ): NodeDiagnostic[] {
-	validator(data);
+	try {
+		validator(data);
+	} catch (error) {
+		const detail = error instanceof Error ? error.message : String(error);
+		return [createDiagnostic({
+			severity: "error",
+			source: "schema",
+			message: `Schema validation failed: ${detail}`,
+			path: { format, segments: [] },
+		})];
+	}
 	if (!validator.errors) return [];
-	return validator.errors.map((e) => errorToDiagnostic(e, format));
+	return validator.errors.map((e) => errorToDiagnostic(e, data, format));
 }
 
-function errorToDiagnostic(e: ErrorObject, format: DataFormat): NodeDiagnostic {
-	const path = jsonPointerToPath(e.instancePath, format);
+function errorToDiagnostic(e: ErrorObject, data: unknown, format: DataFormat): NodeDiagnostic {
+	const path = jsonPointerToPath(e.instancePath, data, format);
 	const detail = formatErrorDetail(e);
 	return createDiagnostic({
 		severity: "error",
@@ -83,14 +95,24 @@ function formatErrorDetail(e: ErrorObject): string {
 	return base;
 }
 
-function jsonPointerToPath(pointer: string, format: DataFormat): DataPath | undefined {
-	if (pointer === "" || pointer === "/") return { format, segments: [] };
+function jsonPointerToPath(pointer: string, data: unknown, format: DataFormat): DataPath | undefined {
+	if (pointer === "") return { format, segments: [] };
 	const tokens = pointer.split("/").slice(1).map(decodeJsonPointerToken);
-	const segments: DataPathSegment[] = tokens.map((t) => {
-		if (/^\d+$/.test(t)) return { type: "index", index: Number(t) };
-		return { type: "key", key: t };
+	let currentValue = data;
+	const segments: DataPathSegment[] = tokens.map((token) => {
+		const segment = Array.isArray(currentValue) && /^\d+$/.test(token)
+			? { type: "index" as const, index: Number(token) }
+			: { type: "key" as const, key: token };
+		currentValue = getChildValue(currentValue, segment);
+		return segment;
 	});
 	return { format, segments };
+}
+
+function getChildValue(value: unknown, segment: DataPathSegment): unknown {
+	if (value === null || typeof value !== "object") return undefined;
+	if (segment.type === "key") return (value as Record<string, unknown>)[segment.key];
+	return (value as unknown[])[segment.index];
 }
 
 function decodeJsonPointerToken(token: string): string {

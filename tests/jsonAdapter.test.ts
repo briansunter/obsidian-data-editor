@@ -14,6 +14,14 @@ function parse(source: string): ParsedDocument {
 
 const opts = { jsonIndent: 2, jsonTrailingNewline: false } as const;
 
+describe("jsonAdapter document selection", () => {
+	test("keeps the single JSON document active", () => {
+		const doc = parse('{"a":1}');
+		expect(jsonAdapter.selectDocument(doc, 0)).toBe(doc);
+		expect(jsonAdapter.selectDocument(doc, 1)).toBe(doc);
+	});
+});
+
 describe("jsonAdapter.parse", () => {
 	test("returns null document for empty source", () => {
 		const r = jsonAdapter.parse("");
@@ -44,6 +52,20 @@ describe("jsonAdapter.parse", () => {
 		expect(r.diagnostics.length).toBe(1);
 		expect(r.diagnostics[0]?.severity).toBe("error");
 		expect(r.diagnostics[0]?.source).toBe("parser");
+	});
+
+	test("rejects non-finite numbers produced by JSON number literals", () => {
+		const r = jsonAdapter.parse('{"value":1e400}');
+		expect(r.ok).toBe(false);
+		expect(r.document).toBeNull();
+		expect(r.diagnostics[0]?.severity).toBe("error");
+		expect(r.diagnostics[0]?.source).toBe("parser");
+	});
+
+	test("accepts negative zero as JSON-semantic zero", () => {
+		const r = jsonAdapter.parse("-0");
+		expect(r.ok).toBe(true);
+		expect(Object.is(r.document?.value, -0)).toBe(true);
 	});
 });
 
@@ -78,10 +100,27 @@ describe("jsonAdapter.serialize", () => {
 		expect(r.text).toBe("null");
 	});
 
+	test("refuses to serialize malformed documents containing non-finite numbers", () => {
+		const doc: ParsedDocument = { format: "json", value: { nested: [Number.NaN] } };
+		expect(() => jsonAdapter.serialize(doc, opts)).toThrow("non-finite numbers");
+	});
+
+	test("serializes negative zero as JSON-semantic zero", () => {
+		const r = jsonAdapter.serialize(parse("-0"), opts);
+		expect(r.text).toBe("0");
+	});
+
 	test("sorts keys deeply when jsonSortKeysOnFormat is true", () => {
 		const doc = parse('{"b":1,"a":{"d":4,"c":3}}');
 		const r = jsonAdapter.serialize(doc, { ...opts, jsonSortKeysOnFormat: true });
 		expect(r.text).toBe('{\n  "a": {\n    "c": 3,\n    "d": 4\n  },\n  "b": 1\n}');
+	});
+
+	test("keeps an own __proto__ JSON key while sorting deeply", () => {
+		const doc = parse('{"z":0,"__proto__":{"b":2,"a":1}}');
+		const r = jsonAdapter.serialize(doc, { ...opts, jsonSortKeysOnFormat: true });
+		expect(r.text).toBe('{\n  "__proto__": {\n    "a": 1,\n    "b": 2\n  },\n  "z": 0\n}');
+		expect(Object.getPrototypeOf(doc.value)).toBe(Object.prototype);
 	});
 
 	test("preserves insertion order when sort flag is off", () => {
@@ -115,6 +154,15 @@ describe("jsonAdapter.getValue", () => {
 	test("returns undefined for missing key", () => {
 		const doc = parse('{"a":1}');
 		expect(jsonAdapter.getValue(doc, segs({ type: "key", key: "missing" }))).toBeUndefined();
+	});
+
+	test("does not expose inherited object properties but reads own __proto__ keys", () => {
+		const empty = parse("{}");
+		expect(jsonAdapter.getValue(empty, segs({ type: "key", key: "toString" }))).toBeUndefined();
+		expect(jsonAdapter.getValue(empty, segs({ type: "key", key: "__proto__" }))).toBeUndefined();
+
+		const special = parse('{"__proto__":42}');
+		expect(jsonAdapter.getValue(special, segs({ type: "key", key: "__proto__" }))).toBe(42);
 	});
 
 	test("returns undefined when descending into a scalar", () => {
@@ -532,6 +580,22 @@ describe("jsonAdapter convert-node", () => {
 		expect(r.diagnostics.some((d) => d.severity === "warning")).toBe(true);
 	});
 
+	test("warns whenever a non-empty container conversion discards children", () => {
+		const objectToArray = jsonAdapter.applyOperation(parse('{"a":1}'), {
+			type: "convert-node",
+			path: root(),
+			nextType: "array",
+		});
+		expect(objectToArray.diagnostics.some((d) => d.severity === "warning")).toBe(true);
+
+		const arrayToObject = jsonAdapter.applyOperation(parse("[1]"), {
+			type: "convert-node",
+			path: root(),
+			nextType: "object",
+		});
+		expect(arrayToObject.diagnostics.some((d) => d.severity === "warning")).toBe(true);
+	});
+
 	test("empty object → number is not flagged lossy", () => {
 		const doc = parse("{}");
 		const r = jsonAdapter.applyOperation(doc, { type: "convert-node", path: root(), nextType: "number" });
@@ -558,6 +622,61 @@ describe("jsonAdapter convert-node", () => {
 });
 
 describe("jsonAdapter operation error paths", () => {
+	test("rejects nested non-finite operation values atomically", () => {
+		const doc = parse('{"target":null,"items":[]}');
+		const operations = [
+			{
+				type: "set-value" as const,
+				path: segs({ type: "key", key: "target" }),
+				value: { nested: [Number.NaN] },
+			},
+			{
+				type: "insert-child" as const,
+				parentPath: segs({ type: "key", key: "items" }),
+				position: "child-end" as const,
+				value: { nested: [Number.POSITIVE_INFINITY] },
+			},
+		];
+
+		for (const operation of operations) {
+			const result = jsonAdapter.applyOperation(doc, operation);
+			expect(result.ok).toBe(false);
+			expect(result.document).toBe(doc);
+			expect(doc.value).toEqual({ target: null, items: [] });
+		}
+	});
+
+	test("rejects operations against a malformed document containing non-finite numbers", () => {
+		const doc: ParsedDocument = { format: "json", value: { items: [Number.NEGATIVE_INFINITY] } };
+		const result = jsonAdapter.applyOperation(doc, {
+			type: "delete-node",
+			path: segs({ type: "key", key: "items" }, { type: "index", index: 0 }),
+		});
+		expect(result.ok).toBe(false);
+		expect(result.document).toBe(doc);
+	});
+
+	test("rejects invalid operation target paths without changing the document", () => {
+		const doc = parse('{"object":{"value":1},"items":[10]}');
+		const invalidOperations = [
+			{ type: "set-value" as const, path: segs({ type: "key", key: "missing" }), value: 2 },
+			{ type: "convert-node" as const, path: segs({ type: "key", key: "missing" }), nextType: "string" as const },
+			{ type: "delete-node" as const, path: segs({ type: "key", key: "items" }, { type: "index", index: 1 }) },
+			{ type: "duplicate-node" as const, path: segs({ type: "key", key: "items" }, { type: "index", index: -1 }) },
+			{ type: "move-node" as const, path: segs({ type: "key", key: "items" }, { type: "index", index: 0.5 }), direction: "down" as const },
+			{ type: "rename-key" as const, path: { format: "yaml" as const, segments: [{ type: "key" as const, key: "object" }] }, nextKey: "renamed" },
+			{ type: "delete-node" as const, path: segs({ type: "document", index: 0 }, { type: "key", key: "object" }) },
+			{ type: "set-value" as const, path: segs({ type: "key", key: "object" }, { type: "index", index: 0 }), value: 2 },
+		];
+
+		for (const operation of invalidOperations) {
+			const result = jsonAdapter.applyOperation(doc, operation);
+			expect(result.ok).toBe(false);
+			expect(result.document).toBe(doc);
+			expect(doc.value).toEqual({ object: { value: 1 }, items: [10] });
+		}
+	});
+
 	test("rename-key throws when parent is not an object", () => {
 		const doc = parse("[1,2]");
 		const r = jsonAdapter.applyOperation(doc, {
@@ -568,15 +687,14 @@ describe("jsonAdapter operation error paths", () => {
 		expect(r.ok).toBe(false);
 	});
 
-	test("delete-node with mismatched parent/segment type fails", () => {
+	test("rejects deleting a missing object key", () => {
 		const doc = parse('{"a":[1,2]}');
-		// path implies index but parent is an object
 		const r = jsonAdapter.applyOperation(doc, {
 			type: "delete-node",
 			path: segs({ type: "key", key: "a" }, { type: "key", key: "missing" }),
 		});
-		// Deleting a missing key from an object: parent matches type but key not present — passes through filter, no-op.
-		expect(r.ok).toBe(true);
+		expect(r.ok).toBe(false);
+		expect(r.document).toBe(doc);
 	});
 
 	test("duplicate-node fails on root", () => {
@@ -591,7 +709,7 @@ describe("jsonAdapter operation error paths", () => {
 		expect(r.ok).toBe(false);
 	});
 
-	test("insert-child with array reference but no last index falls through to append", () => {
+	test("rejects an array insert reference that is not an immediate child", () => {
 		const doc = parse("[1,2]");
 		const r = jsonAdapter.applyOperation(doc, {
 			type: "insert-child",
@@ -600,11 +718,11 @@ describe("jsonAdapter operation error paths", () => {
 			referencePath: root(), // no last segment → falls through to push
 			value: 99,
 		});
-		expect(r.ok).toBe(true);
-		expect(r.document.value).toEqual([1, 2, 99]);
+		expect(r.ok).toBe(false);
+		expect(r.document).toBe(doc);
 	});
 
-	test("insert-child into object with object reference but no last key falls through to append", () => {
+	test("rejects an object insert reference that is not an immediate child", () => {
 		const doc = parse('{"a":1}');
 		const r = jsonAdapter.applyOperation(doc, {
 			type: "insert-child",
@@ -614,12 +732,95 @@ describe("jsonAdapter operation error paths", () => {
 			key: "b",
 			value: 2,
 		});
-		expect(r.ok).toBe(true);
-		expect(Object.keys(r.document.value as object)).toEqual(["a", "b"]);
+		expect(r.ok).toBe(false);
+		expect(r.document).toBe(doc);
+	});
+});
+
+describe("jsonAdapter JSON special keys", () => {
+	test("preserves an own __proto__ key through object rebuild operations", () => {
+		const assertPreserved = (value: unknown) => {
+			const object = value as Record<string, unknown>;
+			expect(Object.getPrototypeOf(object)).toBe(Object.prototype);
+			expect(Object.hasOwn(object, "__proto__")).toBe(true);
+			expect(object["__proto__"]).toEqual({ safe: true });
+		};
+
+		const renamed = jsonAdapter.applyOperation(parse('{"__proto__":{"safe":true},"a":1}'), {
+			type: "rename-key",
+			path: segs({ type: "key", key: "a" }),
+			nextKey: "b",
+		});
+		assertPreserved(renamed.document.value);
+
+		const renamedToSpecialKey = jsonAdapter.applyOperation(parse('{"a":{"safe":true}}'), {
+			type: "rename-key",
+			path: segs({ type: "key", key: "a" }),
+			nextKey: "__proto__",
+		});
+		assertPreserved(renamedToSpecialKey.document.value);
+
+		const inserted = jsonAdapter.applyOperation(parse('{"__proto__":{"safe":true},"a":1}'), {
+			type: "insert-child",
+			parentPath: root(),
+			position: "child-start",
+			key: "b",
+			value: 2,
+		});
+		assertPreserved(inserted.document.value);
+
+		const insertedSpecialKey = jsonAdapter.applyOperation(parse('{"a":1}'), {
+			type: "insert-child",
+			parentPath: root(),
+			position: "child-end",
+			key: "__proto__",
+			value: { safe: true },
+		});
+		assertPreserved(insertedSpecialKey.document.value);
+
+		const deleted = jsonAdapter.applyOperation(parse('{"__proto__":{"safe":true},"a":1}'), {
+			type: "delete-node",
+			path: segs({ type: "key", key: "a" }),
+		});
+		assertPreserved(deleted.document.value);
+
+		const duplicated = jsonAdapter.applyOperation(parse('{"__proto__":{"safe":true},"a":1}'), {
+			type: "duplicate-node",
+			path: segs({ type: "key", key: "a" }),
+		});
+		assertPreserved(duplicated.document.value);
+
+		const moved = jsonAdapter.applyOperation(parse('{"__proto__":{"safe":true},"a":1}'), {
+			type: "move-node",
+			path: segs({ type: "key", key: "a" }),
+			direction: "up",
+		});
+		assertPreserved(moved.document.value);
 	});
 });
 
 describe("jsonAdapter round-trip", () => {
+	test("clones caller-supplied operation values before storing them", () => {
+		const setValue = { nested: { value: 1 } };
+		const setResult = jsonAdapter.applyOperation(parse('{"target":null}'), {
+			type: "set-value",
+			path: segs({ type: "key", key: "target" }),
+			value: setValue,
+		});
+		setValue.nested.value = 2;
+		expect(setResult.document.value).toEqual({ target: { nested: { value: 1 } } });
+
+		const insertedValue = { nested: { value: 1 } };
+		const insertResult = jsonAdapter.applyOperation(parse("[]"), {
+			type: "insert-child",
+			parentPath: root(),
+			position: "child-end",
+			value: insertedValue,
+		});
+		insertedValue.nested.value = 2;
+		expect(insertResult.document.value).toEqual([{ nested: { value: 1 } }]);
+	});
+
 	test("sequential ops compose without mutating prior documents", () => {
 		const doc0 = parse('{"a":1,"b":[10,20]}');
 		const r1 = jsonAdapter.applyOperation(doc0, {

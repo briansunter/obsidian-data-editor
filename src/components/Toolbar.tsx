@@ -124,7 +124,8 @@ export default function Toolbar(props: ToolbarProps) {
 						className={mode === "tree" ? "is-active" : ""}
 						onClick={() => onModeChange("tree")}
 						disabled={!canTree && mode !== "tree"}
-						title={canTree ? "Tree mode" : "Tree mode unavailable: fix parse errors"}
+						title={canTree ? "Tree mode" : "Tree mode unavailable for this document"}
+						aria-pressed={mode === "tree"}
 					>
 						Tree
 					</button>
@@ -132,6 +133,7 @@ export default function Toolbar(props: ToolbarProps) {
 						type="button"
 						className={mode === "source" ? "is-active" : ""}
 						onClick={() => onModeChange("source")}
+						aria-pressed={mode === "source"}
 					>
 						Source
 					</button>
@@ -140,7 +142,8 @@ export default function Toolbar(props: ToolbarProps) {
 						className={mode === "split" ? "is-active" : ""}
 						onClick={() => onModeChange("split")}
 						disabled={!canTree && mode !== "split"}
-						title={canTree ? "Split mode" : "Split mode unavailable: fix parse errors"}
+						title={canTree ? "Split mode" : "Split mode unavailable for this document"}
+						aria-pressed={mode === "split"}
 					>
 						Split
 					</button>
@@ -155,13 +158,15 @@ export default function Toolbar(props: ToolbarProps) {
 				{documentCount > 1 && (
 					<>
 						<span className="data-editor-toolbar-sep" aria-hidden="true" />
-						<div className="data-editor-doc-tabs" role="group" aria-label="YAML documents">
+						<div className="data-editor-doc-tabs" role="tablist" aria-label="YAML documents">
 							{Array.from({ length: documentCount }, (_, i) => (
 								<button
 									key={i}
 									type="button"
+									role="tab"
 									className={i === activeDocIndex ? "is-active" : ""}
 									onClick={() => onActiveDocChange(i)}
+									aria-selected={i === activeDocIndex}
 								>
 									Doc {i + 1}
 								</button>
@@ -176,6 +181,7 @@ export default function Toolbar(props: ToolbarProps) {
 					<input
 						type="search"
 						placeholder="Search keys, values, paths"
+						aria-label="Search keys, values, and paths"
 						value={searchQuery}
 						onChange={(e) => onSearchChange(e.target.value)}
 						onKeyDown={(e) => {
@@ -188,10 +194,24 @@ export default function Toolbar(props: ToolbarProps) {
 					/>
 				</div>
 				{searchQuery !== "" && (
-					<span className="data-editor-search-count">
+					<span className="data-editor-search-count" aria-live="polite" aria-atomic="true">
 						{searchCount === 0 ? "0" : `${searchIndex + 1} of ${searchCount}`}
 					</span>
 				)}
+				<div className="data-editor-search-nav">
+					<ToolbarButton
+						icon="chevron-up"
+						title="Previous search result"
+						onClick={onSearchPrev}
+						disabled={searchCount === 0}
+					/>
+					<ToolbarButton
+						icon="chevron-down"
+						title="Next search result"
+						onClick={onSearchNext}
+						disabled={searchCount === 0}
+					/>
+				</div>
 			</div>
 			<div className="data-editor-toolbar-actions">
 				<ToolbarButton

@@ -45,13 +45,79 @@ export function pathEquals(a: DataPath, b: DataPath): boolean {
 	return true;
 }
 
+const URI_COMPONENT_SAFE = (codePoint: number): boolean =>
+	(codePoint >= 0x41 && codePoint <= 0x5a) ||
+	(codePoint >= 0x61 && codePoint <= 0x7a) ||
+	(codePoint >= 0x30 && codePoint <= 0x39) ||
+	codePoint === 0x2d ||
+	codePoint === 0x5f ||
+	codePoint === 0x2e ||
+	codePoint === 0x21 ||
+	codePoint === 0x7e ||
+	codePoint === 0x2a ||
+	codePoint === 0x27 ||
+	codePoint === 0x28 ||
+	codePoint === 0x29;
+
+const HEX = "0123456789ABCDEF";
+
+function appendPercentByte(result: string, byte: number): string {
+	return result + "%" + HEX[(byte >> 4) & 0x0f] + HEX[byte & 0x0f];
+}
+
+/**
+ * Encode a key using encodeURIComponent semantics, including for strings that
+ * contain lone UTF-16 surrogates. `encodeURIComponent` throws for those
+ * strings, but they are valid JavaScript strings (and can come from JSON
+ * escape sequences). Lone surrogates are encoded as their UTF-8 code-unit
+ * representation, which cannot collide with any well-formed Unicode scalar.
+ */
+function encodeCanonicalKey(key: string): string {
+	try {
+		// Keep the established IDs for ordinary, well-formed keys.
+		return encodeURIComponent(key);
+	} catch {
+		let encoded = "";
+		for (let i = 0; i < key.length; i++) {
+			const first = key.charCodeAt(i);
+			let codePoint = first;
+			if (first >= 0xd800 && first <= 0xdbff && i + 1 < key.length) {
+				const second = key.charCodeAt(i + 1);
+				if (second >= 0xdc00 && second <= 0xdfff) {
+					codePoint = 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00);
+					i++;
+				}
+			}
+
+			if (URI_COMPONENT_SAFE(codePoint)) {
+				encoded += String.fromCodePoint(codePoint);
+			} else if (codePoint <= 0x7f) {
+				encoded = appendPercentByte(encoded, codePoint);
+			} else if (codePoint <= 0x7ff) {
+				encoded = appendPercentByte(encoded, 0xc0 | (codePoint >> 6));
+				encoded = appendPercentByte(encoded, 0x80 | (codePoint & 0x3f));
+			} else if (codePoint <= 0xffff) {
+				encoded = appendPercentByte(encoded, 0xe0 | (codePoint >> 12));
+				encoded = appendPercentByte(encoded, 0x80 | ((codePoint >> 6) & 0x3f));
+				encoded = appendPercentByte(encoded, 0x80 | (codePoint & 0x3f));
+			} else {
+				encoded = appendPercentByte(encoded, 0xf0 | (codePoint >> 18));
+				encoded = appendPercentByte(encoded, 0x80 | ((codePoint >> 12) & 0x3f));
+				encoded = appendPercentByte(encoded, 0x80 | ((codePoint >> 6) & 0x3f));
+				encoded = appendPercentByte(encoded, 0x80 | (codePoint & 0x3f));
+			}
+		}
+		return encoded;
+	}
+}
+
 export function pathToCanonicalId(path: DataPath): string {
 	if (path.segments.length === 0) return ROOT_ID;
 	const parts: string[] = [];
 	for (const seg of path.segments) {
 		// Encode the key so values containing "/" or ":" cannot collide with
 		// the segment-prefix syntax (e.g. a key "a/k:b" must not look like nested keys "a","b").
-		if (seg.type === "key") parts.push(`k:${encodeURIComponent(seg.key)}`);
+		if (seg.type === "key") parts.push(`k:${encodeCanonicalKey(seg.key)}`);
 		else if (seg.type === "index") parts.push(`i:${seg.index}`);
 		else parts.push(`d:${seg.index}`);
 	}

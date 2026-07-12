@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { Compartment, EditorState } from "@codemirror/state";
+import { Annotation, Compartment, EditorState, Transaction } from "@codemirror/state";
 import {
 	EditorView,
 	crosshairCursor,
@@ -51,7 +51,13 @@ interface CodeMirrorSourceProps {
 	lineWrapping: boolean;
 	diagnostics: NodeDiagnostic[];
 	onChange: (next: string) => void;
+	revealRequest?: {
+		id: number;
+		location: NonNullable<NodeDiagnostic["location"]>;
+	} | null;
 }
+
+const parentSync = Annotation.define<boolean>();
 
 // HighlightStyle bound to Obsidian theme variables so source-mode tokens
 // follow the user's theme. Lezer matches tags by exact identity, so
@@ -75,7 +81,7 @@ const obsidianHighlightStyle = HighlightStyle.define([
 	{ tag: t.meta, color: "var(--text-faint)" },
 ]);
 
-function locationToOffset(
+export function locationToOffset(
 	loc: NodeDiagnostic["location"],
 	doc: EditorState["doc"],
 ): number | undefined {
@@ -119,6 +125,7 @@ export default function CodeMirrorSource({
 	lineWrapping,
 	diagnostics,
 	onChange,
+	revealRequest,
 }: CodeMirrorSourceProps) {
 	const containerRef = useRef<HTMLDivElement>(null);
 	const viewRef = useRef<EditorView | null>(null);
@@ -135,7 +142,10 @@ export default function CodeMirrorSource({
 
 		const language = format === "json" ? json() : yaml();
 		const updateListener = EditorView.updateListener.of((update) => {
-			if (update.docChanged) {
+			const cameFromParent = update.transactions.some(
+				(transaction) => transaction.annotation(parentSync) === true,
+			);
+			if (update.docChanged && !cameFromParent) {
 				onChangeRef.current(update.state.doc.toString());
 			}
 		});
@@ -143,7 +153,11 @@ export default function CodeMirrorSource({
 		const view = new EditorView({
 			state: EditorState.create({
 				doc: value,
-				extensions: [
+					extensions: [
+					EditorView.contentAttributes.of({
+						"aria-label": "Source editor",
+						"aria-multiline": "true",
+					}),
 					lineNumbers(),
 					highlightActiveLineGutter(),
 					highlightActiveLine(),
@@ -232,7 +246,14 @@ export default function CodeMirrorSource({
 		if (!view) return;
 		const current = view.state.doc.toString();
 		if (current === value) return;
-		view.dispatch({ changes: { from: 0, to: current.length, insert: value } });
+		view.dispatch({
+			changes: { from: 0, to: current.length, insert: value },
+			selection: {
+				anchor: Math.min(view.state.selection.main.anchor, value.length),
+				head: Math.min(view.state.selection.main.head, value.length),
+			},
+			annotations: [parentSync.of(true), Transaction.addToHistory.of(false)],
+		});
 	}, [value]);
 
 	useEffect(() => {
@@ -263,5 +284,17 @@ export default function CodeMirrorSource({
 		});
 	}, [diagnostics]);
 
-	return <div ref={containerRef} className="data-editor-codemirror" />;
+	useEffect(() => {
+		const view = viewRef.current;
+		if (!view || !revealRequest) return;
+		const offset = locationToOffset(revealRequest.location, view.state.doc);
+		if (offset === undefined) return;
+		view.dispatch({
+			selection: { anchor: offset },
+			effects: EditorView.scrollIntoView(offset, { y: "center" }),
+		});
+		view.focus();
+	}, [revealRequest]);
+
+	return <div ref={containerRef} className="data-editor-codemirror" role="region" aria-label="Source editor" />;
 }

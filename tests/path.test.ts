@@ -131,6 +131,40 @@ describe("pathToCanonicalId", () => {
 		const id = pathToCanonicalId(json([{ type: "key", key: "hello world" }]));
 		expect(id).toBe("$/k:hello%20world");
 	});
+
+	test("encodes separators and percent signs without collisions", () => {
+		const keyId = pathToCanonicalId(json([{ type: "key", key: "a/k:b%2Fc" }]));
+		const nestedId = pathToCanonicalId(
+			json([
+				{ type: "key", key: "a" },
+				{ type: "key", key: "k:b%2Fc" },
+			]),
+		);
+		expect(keyId).toBe("$/k:a%2Fk%3Ab%252Fc");
+		expect(keyId).not.toBe(nestedId);
+	});
+
+	test("encodes lone surrogates without throwing", () => {
+		const high = pathToCanonicalId(json([{ type: "key", key: "\ud800" }]));
+		const low = pathToCanonicalId(json([{ type: "key", key: "\udc00" }]));
+		expect(high).toBe("$/k:%ED%A0%80");
+		expect(low).toBe("$/k:%ED%B0%80");
+		expect(high).not.toBe(low);
+	});
+
+	test("distinguishes lone surrogates from the replacement character", () => {
+		const high = pathToCanonicalId(json([{ type: "key", key: "\ud800" }]));
+		const low = pathToCanonicalId(json([{ type: "key", key: "\udc00" }]));
+		const replacement = pathToCanonicalId(json([{ type: "key", key: "\ufffd" }]));
+		expect(replacement).toBe("$/k:%EF%BF%BD");
+		expect(high).not.toBe(replacement);
+		expect(low).not.toBe(replacement);
+	});
+
+	test("is deterministic for repeated keys", () => {
+		const path = json([{ type: "key", key: "prefix\ud800/suffix%" }]);
+		expect(pathToCanonicalId(path)).toBe(pathToCanonicalId(path));
+	});
 });
 
 describe("pathToJsonPointer", () => {

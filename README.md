@@ -4,6 +4,8 @@ Edit JSON and YAML files inside Obsidian with a visual tree editor.
 
 The plugin registers a custom file view for `.json`, `.yaml`, and `.yml` files. Documents are parsed into a collapsible tree where you can browse nested data, edit scalar values inline, add or remove keys and items, search by key/value/path, and copy paths. A CodeMirror-backed source mode and a side-by-side split mode are always available, so unusual constructs are never trapped behind the GUI.
 
+Requires Obsidian 1.1.0 or newer. Saves use Obsidian's atomic file-processing API to detect concurrent edits from other panes or tools.
+
 YAML files keep their comments, anchors, aliases, tags, and multi-document structure across edits whenever the operation supports preservation. Schema validation can be enabled per file glob from the settings tab; schemas are loaded from inside the vault. No network requests are made.
 
 ![Data Editor split mode showing a JSON schema in tree view alongside the source editor](docs/screenshots/tree-source-split.png)
@@ -17,7 +19,7 @@ YAML files keep their comments, anchors, aliases, tags, and multi-document struc
 - Add property / add item (insert-before / insert-after exist at the adapter level but are not yet exposed in the UI)
 - Delete, duplicate, move up/down within a parent
 - Type conversion (string ↔ number ↔ boolean ↔ null ↔ object ↔ array) with a confirm prompt for lossy YAML changes
-- Keyboard navigation (arrow keys to move, Enter to expand/collapse the selected container, double-click to edit a scalar) with ARIA tree semantics
+- Keyboard navigation with ARIA tree semantics; explicit **Edit key** and **Edit value** actions work with keyboard, pointer, and touch
 - Search keys, values, and paths with auto-expansion of ancestors
 - Copy node path as JSON Pointer
 - Undo / redo across tree edits
@@ -27,6 +29,7 @@ YAML files keep their comments, anchors, aliases, tags, and multi-document struc
 - Comments, anchors, aliases, and tags shown as metadata badges on each row
 - Operations preserve comments and anchors when the underlying yaml AST supports it; potentially-lossy edits prompt for confirmation (toggleable in settings)
 - Multi-document files exposed as switchable document tabs; all documents are saved together so unedited documents are never dropped
+- YAML constructs that cannot be represented unambiguously by string/index tree paths (for example non-string keys, special collection tags, precision-unsafe numbers, or duplicate anchors) remain available unchanged in source mode
 
 ### Source / split mode
 - CodeMirror 6 source editor with JSON / YAML syntax highlighting, bracket matching, fold gutters, and line numbers
@@ -45,19 +48,24 @@ YAML files keep their comments, anchors, aliases, tags, and multi-document struc
 
 ## Settings
 
-The settings tab exposes general (default mode, auto-save), JSON (indentation, sort keys on save, trailing newline), YAML (show anchors / aliases, confirm lossy operations), schema validation (enable, mapping table), and advanced (allow saving invalid source) sections.
+The settings tab exposes general (default mode, expansion depth, auto-save), JSON (indentation, sort keys on save, trailing newline), YAML (show anchors / aliases, confirm lossy operations), schema validation (enable, mapping table), and advanced (large-file threshold, allow saving invalid source) sections.
 
 ## Development
 
 ```bash
 bun install
 bun run dev         # watch build (writes main.js to repo root)
-bun run build       # type-check + production bundle
+bun run build       # source type-check + production bundle
+bun run typecheck:tooling  # strict type-check for tests and Bun scripts
 bun run lint
+bun test            # Bun unit and component tests
+bun run test:coverage  # Bun test suite with coverage
 bun run smoke       # adapter contract smoke tests
+bun run validate:release  # validate release metadata and a built main.js
+bun run check       # run the full local CI gate
 ```
 
-The repo uses [Bun](https://bun.com) for installs, scripts, and the smoke harness. `bun install` resolves the CodeMirror peer-range conflict via the `overrides` block in `package.json`; if you have to fall back to npm, use `npm install --legacy-peer-deps`.
+The repo uses [Bun](https://bun.com) for installs, scripts, unit tests, coverage, and the smoke harness. `bun install` resolves the CodeMirror peer-range conflict via the `overrides` block in `package.json`; if you have to fall back to npm, use `npm install --legacy-peer-deps`.
 
 To iterate against a real vault, point the plugin at it once and then run the watch script:
 

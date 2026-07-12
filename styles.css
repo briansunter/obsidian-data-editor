@@ -70,6 +70,16 @@ Data Editor plugin styles
 	max-width: 380px;
 }
 
+.data-editor-search-nav {
+	display: inline-flex;
+	gap: 2px;
+}
+
+.data-editor-search-nav button {
+	padding: 4px;
+	min-width: 28px;
+}
+
 .data-editor-search-wrapper {
 	position: relative;
 	flex: 1;
@@ -397,6 +407,11 @@ Data Editor plugin styles
 
 .data-editor-row-selected:hover {
 	background: rgba(var(--interactive-accent-rgb, 62, 137, 255), 0.22);
+}
+
+.data-editor-row-current-match {
+	outline: 2px solid var(--color-yellow, #f1c40f);
+	outline-offset: -2px;
 }
 
 .data-editor-row-match {
@@ -766,6 +781,11 @@ Data Editor plugin styles
 	background: var(--text-warning);
 }
 
+.data-editor-diagnostic-marker-info {
+	color: var(--text-on-accent);
+	background: var(--text-muted);
+}
+
 .data-editor-diagnostics {
 	max-height: 160px;
 	overflow-y: auto;
@@ -809,4 +829,83 @@ Data Editor plugin styles
 .data-editor-mapping-textarea {
 	width: 100%;
 	font-family: var(--font-monospace);
+}
+
+/* ───────────────────────── Narrow layouts ───────────────────────── */
+
+@media (max-width: 600px) {
+	.data-editor-toolbar {
+		align-items: stretch;
+		gap: 8px;
+		padding: 8px;
+	}
+
+	.data-editor-toolbar-left,
+	.data-editor-toolbar-actions {
+		width: 100%;
+	}
+
+	.data-editor-toolbar-left,
+	.data-editor-toolbar-status,
+	.data-editor-status-bar {
+		flex-wrap: wrap;
+	}
+
+	.data-editor-toolbar-search {
+		order: 3;
+		width: 100%;
+		min-width: 0;
+		max-width: none;
+	}
+
+	.data-editor-search-wrapper {
+		min-width: 0;
+	}
+
+	.data-editor-body-split {
+		flex-direction: column;
+	}
+
+	.data-editor-body-split .data-editor-tree-wrapper {
+		border-right: 0;
+		border-bottom: 1px solid var(--background-modifier-border);
+	}
+
+	.data-editor-body-split .data-editor-tree-wrapper,
+	.data-editor-body-split .data-editor-source-wrapper {
+		min-height: 180px;
+	}
+
+	.data-editor-toolbar button,
+	.data-editor-mode-switch button,
+	.data-editor-doc-tabs button,
+	.data-editor-empty-choices button {
+		min-height: 40px;
+	}
+
+	.data-editor-toolbar-search input,
+	.data-editor-scalar-input {
+		min-height: 40px;
+	}
+
+	.data-editor-disclosure,
+	.data-editor-row-actions button {
+		width: 40px;
+		height: 40px;
+	}
+
+	.data-editor-row {
+		min-height: 44px;
+	}
+
+	.data-editor-diagnostic {
+		grid-template-columns: 1fr;
+		gap: 2px;
+		min-height: 44px;
+		padding: 8px 12px;
+	}
+
+	.data-editor-status-bar {
+		justify-content: flex-start;
+	}
 }

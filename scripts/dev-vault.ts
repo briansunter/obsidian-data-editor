@@ -36,16 +36,16 @@ if (!vaultPluginDir) {
 	process.exit(1);
 }
 
-await mkdir(vaultPluginDir, { recursive: true });
+const destinationPluginDir = vaultPluginDir;
 
-const SYNC_FILES = ["main.js", "manifest.json", "styles.css"];
+await mkdir(destinationPluginDir, { recursive: true });
 
 async function syncFile(file: string): Promise<void> {
 	const src = Bun.file(file);
 	if (!(await src.exists())) return;
 	try {
-		await Bun.write(resolve(vaultPluginDir, file), src);
-		console.log(`[vault] ${file} → ${vaultPluginDir}/`);
+		await Bun.write(resolve(destinationPluginDir, file), src);
+		console.log(`[vault] ${file} → ${destinationPluginDir}/`);
 	} catch (error) {
 		console.error(`[vault] failed to copy ${file}:`, error);
 	}

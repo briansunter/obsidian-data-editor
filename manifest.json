@@ -2,7 +2,7 @@
 	"id": "data-editor",
 	"name": "Data Editor",
 	"version": "1.0.0",
-	"minAppVersion": "0.15.0",
+	"minAppVersion": "1.1.0",
 	"description": "Edit JSON and YAML files in a visual tree editor.",
 	"author": "briansunter",
 	"isDesktopOnly": false

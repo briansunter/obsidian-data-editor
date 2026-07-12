@@ -1,52 +1,8 @@
 import { App, PluginSettingTab, Setting } from "obsidian";
 import type DataEditorPlugin from "./main";
+import { MAX_DEFAULT_EXPAND_DEPTH, type ViewMode } from "./settingsModel";
 
-export type ViewMode = "tree" | "source" | "split";
-export type JsonIndent = 2 | 4 | "tab";
-
-export interface DataEditorSettings {
-	defaultMode: ViewMode;
-	autoSave: boolean;
-	autoSaveDelay: number;
-	defaultExpandDepth: number;
-
-	jsonIndent: JsonIndent;
-	jsonSortKeysOnFormat: boolean;
-	jsonTrailingNewline: boolean;
-
-	yamlShowAnchors: boolean;
-	yamlConfirmLossy: boolean;
-
-	sourceWrap: boolean;
-
-	schemaValidationEnabled: boolean;
-	schemaMappingsRaw: string;
-
-	largeFileWarningBytes: number;
-	allowSavingInvalidSource: boolean;
-}
-
-export const DEFAULT_SETTINGS: DataEditorSettings = {
-	defaultMode: "tree",
-	autoSave: true,
-	autoSaveDelay: 500,
-	defaultExpandDepth: 2,
-
-	jsonIndent: 2,
-	jsonSortKeysOnFormat: false,
-	jsonTrailingNewline: true,
-
-	yamlShowAnchors: true,
-	yamlConfirmLossy: true,
-
-	sourceWrap: false,
-
-	schemaValidationEnabled: false,
-	schemaMappingsRaw: "# pattern => schema-path\n# example: configs/*.json => schemas/config.schema.json\n",
-
-	largeFileWarningBytes: 1024 * 1024,
-	allowSavingInvalidSource: false,
-};
+export { DEFAULT_SETTINGS, type DataEditorSettings, type JsonIndent, type ViewMode } from "./settingsModel";
 
 export class DataEditorSettingTab extends PluginSettingTab {
 	plugin: DataEditorPlugin;
@@ -81,6 +37,20 @@ export class DataEditorSettingTab extends PluginSettingTab {
 					this.plugin.settings.autoSave = value;
 					await this.plugin.saveSettings();
 				}),
+			);
+
+		new Setting(containerEl)
+			.setName("Default expansion depth")
+			.setDesc("Number of tree levels to expand when opening a document")
+			.addSlider((slider) =>
+				slider
+					.setLimits(0, MAX_DEFAULT_EXPAND_DEPTH, 1)
+					.setValue(this.plugin.settings.defaultExpandDepth)
+					.setDynamicTooltip()
+					.onChange(async (value) => {
+						this.plugin.settings.defaultExpandDepth = value;
+						await this.plugin.saveSettings();
+					}),
 			);
 
 		new Setting(containerEl)
@@ -195,6 +165,20 @@ export class DataEditorSettingTab extends PluginSettingTab {
 			});
 
 		new Setting(containerEl).setName("Advanced").setHeading();
+
+		new Setting(containerEl)
+			.setName("Large file warning threshold")
+			.setDesc("Show a large-file warning above this source size in bytes")
+			.addText((text) =>
+				text
+					.setValue(String(this.plugin.settings.largeFileWarningBytes))
+					.onChange(async (value) => {
+						const bytes = Number(value);
+						if (!Number.isSafeInteger(bytes) || bytes <= 0) return;
+						this.plugin.settings.largeFileWarningBytes = bytes;
+						await this.plugin.saveSettings();
+					}),
+			);
 
 		new Setting(containerEl)
 			.setName("Allow saving invalid source")
