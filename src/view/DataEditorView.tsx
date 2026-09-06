@@ -43,8 +43,14 @@ export class DataEditorView extends FileView {
 
 	async onLoadFile(file: TFile): Promise<void> {
 		const generation = ++this.loadGeneration;
-		await this.prepareCurrentSessionForUnload();
+		const closeResult = await this.prepareCurrentSessionForUnload();
 		if (generation !== this.loadGeneration) return;
+		if (closeResult?.kind === "blocked") {
+			// The current draft is neither persisted nor durably recovered.
+			// Abort this controlled replacement and retain the session so
+			// the only copy is not destroyed.
+			return;
+		}
 		let content: string;
 		try {
 			content = await this.app.vault.read(file);
@@ -72,10 +78,16 @@ export class DataEditorView extends FileView {
 
 	async onUnloadFile(_file: TFile): Promise<void> {
 		const generation = ++this.loadGeneration;
-		await this.prepareCurrentSessionForUnload();
+		const closeResult = await this.prepareCurrentSessionForUnload();
 		// A new file may have started loading while the flush was in flight;
 		// never destroy the incoming session's state.
 		if (generation !== this.loadGeneration) return;
+		if (closeResult?.kind === "blocked") {
+			// No durable copy exists. Retain session ownership instead of
+			// destroying the only draft; the host may still force teardown,
+			// but the view must not do it preemptively.
+			return;
+		}
 		this.loadedDataFile = null;
 		this.unmountRoot();
 	}
@@ -149,7 +161,13 @@ export class DataEditorView extends FileView {
 			this.app.vault.on("delete", (file) => {
 				if (file.path === path) listener();
 			}),
-			this.app.vault.on("rename", (file) => {
+			// A rename-away must invalidate too: the new path no longer
+			// matches, so check the previous path as well.
+			this.app.vault.on("rename", (file, oldPath) => {
+				if (file.path === path || oldPath === path) listener();
+			}),
+			// A deleted-then-recreated schema must refresh validation.
+			this.app.vault.on("create", (file) => {
 				if (file.path === path) listener();
 			}),
 		];

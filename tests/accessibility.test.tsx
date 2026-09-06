@@ -4,7 +4,16 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 // Components enhance icons in effects. The server markup checks below do not
 // need Obsidian's DOM implementation, so keep the test local and deterministic.
-void mock.module("obsidian", () => ({ setIcon: () => undefined }));
+// Uses the shared superset stub: mocked-module state is shared across test
+// files in one run, so every "obsidian" mock must expose the same exports.
+void mock.module("obsidian", () => createObsidianMock());
+
+import { createObsidianMock } from "./helpers/fakeObsidian";
+import { createSourceEditorStub } from "./helpers/fakeSourceEditor";
+
+void mock.module("../src/components/CodeMirrorSource", () => ({
+	default: createSourceEditorStub(),
+}));
 
 const [
 	{ default: Toolbar },
@@ -174,6 +183,8 @@ describe("accessible component markup", () => {
 				lineWrapping: false,
 				diagnostics: [],
 				onChange: noOp,
+				onUndo: noOp,
+				onRedo: noOp,
 			}),
 		);
 

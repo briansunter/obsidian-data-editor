@@ -11,6 +11,8 @@ export type { VisibleRowWindow } from "../app/treeState";
 interface TreePaneProps {
 	rows: TreeNode[];
 	selectedId: string | null;
+	/** Explicit reveal target; falls back to match-then-selection. */
+	anchorId?: string | null;
 	expandedIds: Set<string>;
 	keyMatchIds: Set<string>;
 	valueMatchIds: Set<string>;
@@ -40,6 +42,7 @@ export default function TreePane(props: TreePaneProps) {
 	const {
 		rows,
 		selectedId,
+		anchorId: anchorIdProp,
 		expandedIds,
 		keyMatchIds,
 		valueMatchIds,
@@ -63,7 +66,7 @@ export default function TreePane(props: TreePaneProps) {
 	const treeRef = useRef<HTMLDivElement | null>(null);
 	const treeInstanceId = useId().replace(/:/g, "");
 
-	const anchorId = currentMatchId ?? selectedId;
+	const anchorId = anchorIdProp ?? currentMatchId ?? selectedId;
 	const windowed = computeVisibleWindow(rows, anchorId);
 
 	useEffect(() => {

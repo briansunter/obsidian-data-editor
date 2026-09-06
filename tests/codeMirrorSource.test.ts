@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { EditorState } from "@codemirror/state";
-import { locationToOffset } from "../src/components/CodeMirrorSource";
+import { locationToOffset } from "../src/model/sourceLocation";
 
 describe("source diagnostic locations", () => {
 	test("prefers and clamps an exact source offset", () => {

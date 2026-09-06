@@ -1,0 +1,213 @@
+import { beforeAll, describe, expect, mock, test } from "bun:test";
+import { DEFAULT_SETTINGS } from "../src/settingsModel";
+import { createObsidianMock } from "./helpers/fakeObsidian";
+import type DataEditorPluginType from "../src/main";
+import type { DataEditorView as DataEditorViewType } from "../src/view/DataEditorView";
+import type { PrepareUnloadFn } from "../src/app/closeOutcome";
+import type { TFile, WorkspaceLeaf } from "obsidian";
+
+// Exercise the actual DataEditorView lifecycle with injected host services.
+// The obsidian and react-dom/client modules are stubbed because there is no
+// host or DOM in this suite; React rendering itself is not executed — the
+// harness captures the rendered element props to drive the real
+// onPrepareUnload registration path.
+
+interface FakeElement {
+	props: Record<string, unknown>;
+}
+
+const renders: FakeElement[] = [];
+let unmountCalls = 0;
+const notices: string[] = [];
+// Read dynamically by the shared stub, so notices land here no matter which
+// test file's mock factory served the "obsidian" specifier.
+globalThis.__dataEditorNotices = notices;
+
+type ViewConstructor = new (
+	leaf: WorkspaceLeaf,
+	plugin: DataEditorPluginType,
+) => DataEditorViewType;
+
+let ViewModule: { DataEditorView: ViewConstructor } | null = null;
+
+function getViewClass(): ViewConstructor {
+	if (!ViewModule) throw new Error("view module not loaded");
+	return ViewModule.DataEditorView;
+}
+
+// Mocking and the dynamic import happen in beforeAll — not at top level —
+// so other test files' top-level mock registrations cannot interleave with
+// this file's module resolution.
+beforeAll(async () => {
+	void mock.module("obsidian", () => createObsidianMock());
+
+	void mock.module("react-dom/client", () => ({
+		createRoot: (_container: unknown) => ({
+			render: (el: unknown) => {
+				renders.push(el as FakeElement);
+			},
+			unmount: () => {
+				unmountCalls += 1;
+			},
+		}),
+	}));
+
+	const imported = (await import("../src/view/DataEditorView")) as unknown as {
+		DataEditorView: ViewConstructor;
+	};
+	ViewModule = { DataEditorView: imported.DataEditorView };
+});
+
+interface VaultHandler {
+	event: string;
+	callback: (...args: Array<unknown>) => void;
+}
+
+function makeHarness(diskByPath: Record<string, string>) {
+	const handlers: VaultHandler[] = [];
+	const offrefs: unknown[] = [];
+	const reads: string[] = [];
+	let refSeq = 0;
+	const vault = {
+		read: (file: { path: string }) => {
+			reads.push(file.path);
+			const text = diskByPath[file.path];
+			if (text === undefined) return Promise.reject(new Error("not found"));
+			return Promise.resolve(text);
+		},
+		on: (event: string, callback: (...args: Array<unknown>) => void) => {
+			const ref = { event, id: (refSeq += 1) };
+			handlers.push({ event, callback });
+			return ref;
+		},
+		offref: (ref: unknown) => {
+			offrefs.push(ref);
+		},
+		adapter: { read: (path: string) => Promise.resolve(diskByPath[path] ?? "") },
+	};
+	const leaf = { app: { vault } };
+	const plugin = {
+		getSettingsSnapshot: () => ({ ...DEFAULT_SETTINGS }),
+		subscribeToSettings: () => () => undefined,
+	};
+	const view = new (getViewClass())(
+		leaf as unknown as WorkspaceLeaf,
+		plugin as unknown as DataEditorPluginType,
+	);
+	return { view, vault, handlers, offrefs, reads };
+}
+
+function tfile(path: string): TFile {
+	const name = path.split("/").pop() ?? path;
+	// Test fake standing in for a vault file; never a real TFile narrow.
+	// eslint-disable-next-line obsidianmd/no-tfile-tfolder-cast
+	return { path, name, extension: name.split(".").pop() ?? "" } as unknown as TFile;
+}
+
+function lastRenderProps(): Record<string, unknown> {
+	const last = renders[renders.length - 1];
+	if (!last) throw new Error("no render captured");
+	return last.props;
+}
+
+function registerPrepareUnload(prepare: PrepareUnloadFn): void {
+	const onPrepareUnload = lastRenderProps()["onPrepareUnload"] as
+		| ((register: PrepareUnloadFn | null) => void)
+		| undefined;
+	if (typeof onPrepareUnload !== "function") throw new Error("onPrepareUnload not provided");
+	onPrepareUnload(prepare);
+}
+
+function loadedSessionOf(view: DataEditorViewType): { file: { path: string } } | null {
+	return (view as unknown as { loadedDataFile: { file: { path: string } } | null })
+		.loadedDataFile;
+}
+
+function resetSpies(): void {
+	renders.length = 0;
+	unmountCalls = 0;
+	notices.length = 0;
+}
+
+describe("view honors blocked close results", () => {
+	test("blocked unload retains the session instead of unmounting", async () => {
+		resetSpies();
+		const { view } = makeHarness({ "note.json": '{"a":1}' });
+		await view.onLoadFile(tfile("note.json"));
+		expect(renders.length).toBe(1);
+		registerPrepareUnload(() => Promise.resolve({ kind: "blocked", reason: "disk down" }));
+		await view.onUnloadFile(tfile("note.json"));
+		expect(unmountCalls).toBe(0);
+		expect(loadedSessionOf(view)).not.toBeNull();
+		expect(notices.some((m) => m.includes("could not save or preserve"))).toBe(true);
+	});
+
+	test("blocked file switch aborts replacement and keeps the old session", async () => {
+		resetSpies();
+		const { view, reads } = makeHarness({ "a.json": '{"a":1}', "b.json": '{"b":2}' });
+		await view.onLoadFile(tfile("a.json"));
+		expect(reads).toEqual(["a.json"]);
+		registerPrepareUnload(() => Promise.resolve({ kind: "blocked", reason: "disk down" }));
+		await view.onLoadFile(tfile("b.json"));
+		expect(reads).toEqual(["a.json"]);
+		expect(unmountCalls).toBe(0);
+		expect(renders.length).toBe(1);
+		expect(loadedSessionOf(view)?.file.path).toBe("a.json");
+	});
+
+	test("successful close still tears down", async () => {
+		resetSpies();
+		const { view } = makeHarness({ "note.json": '{"a":1}' });
+		await view.onLoadFile(tfile("note.json"));
+		registerPrepareUnload(() => Promise.resolve({ kind: "saved", revision: 3 }));
+		await view.onUnloadFile(tfile("note.json"));
+		expect(unmountCalls).toBe(1);
+		expect(loadedSessionOf(view)).toBeNull();
+	});
+
+	test("successful switch loads the incoming file", async () => {
+		resetSpies();
+		const { view, reads } = makeHarness({ "a.json": '{"a":1}', "b.json": '{"b":2}' });
+		await view.onLoadFile(tfile("a.json"));
+		registerPrepareUnload(() => Promise.resolve({ kind: "saved", revision: 3 }));
+		await view.onLoadFile(tfile("b.json"));
+		expect(reads).toEqual(["a.json", "b.json"]);
+		expect(renders.length).toBe(2);
+	});
+});
+
+describe("schema file watching", () => {
+	test("modify, delete, rename-away, and recreate invalidate", () => {
+		resetSpies();
+		const { view, handlers, offrefs } = makeHarness({});
+		let calls = 0;
+		const stop = (
+			view as unknown as {
+				watchVaultFile: (path: string, listener: () => void) => () => void;
+			}
+		).watchVaultFile("schemas/a.json", () => {
+			calls += 1;
+		});
+		const fire = (event: string, ...args: Array<unknown>) => {
+			for (const h of handlers) {
+				if (h.event === event) h.callback(...args);
+			}
+		};
+		fire("modify", { path: "schemas/a.json" });
+		expect(calls).toBe(1);
+		fire("modify", { path: "schemas/other.json" });
+		expect(calls).toBe(1);
+		fire("rename", { path: "schemas/b.json" }, "schemas/a.json");
+		expect(calls).toBe(2);
+		fire("rename", { path: "schemas/b.json" }, "schemas/unrelated.json");
+		expect(calls).toBe(2);
+		fire("delete", { path: "schemas/a.json" });
+		expect(calls).toBe(3);
+		fire("create", { path: "schemas/a.json" });
+		expect(calls).toBe(4);
+		fire("create", { path: "schemas/other.json" });
+		expect(calls).toBe(4);
+		stop();
+		expect(offrefs.length).toBe(4);
+	});
+});

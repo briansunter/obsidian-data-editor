@@ -178,6 +178,49 @@ export function computeVisibleWindow(
 	return { visible, start, end: start + visible.length - 1 };
 }
 
+export type NavigationOrigin = "search" | "select";
+
+/**
+ * The render window and scroll target follow the most recent navigation
+ * action: search traversal reveals the current match, while any keyboard
+ * or pointer selection takes control back. A permanent search-first
+ * priority would leave a keyboard-moved selection outside the DOM.
+ */
+export function resolveRevealAnchor(
+	lastNav: NavigationOrigin,
+	selectedId: string | null,
+	currentMatchId: string | null,
+): string | null {
+	if (lastNav === "search") return currentMatchId ?? selectedId;
+	return selectedId ?? currentMatchId;
+}
+
+/** Keystrokes within this window form one undo transaction. */
+export const SOURCE_EDIT_GROUP_MS = 2000;
+
+export type HistoryEditKind = "source" | "structured";
+
+export interface HistoryEditMeta {
+	kind: HistoryEditKind;
+	at: number;
+}
+
+/**
+ * Whether a source change joins the in-progress typing transaction instead
+ * of pushing a new undo entry. Only consecutive source edits group;
+ * anything structured (tree op, format, redo) starts a fresh transaction.
+ * `now` is injected so tests stay deterministic.
+ */
+export function shouldGroupSourceEdit(
+	last: HistoryEditMeta | null,
+	now: number,
+	windowMs: number = SOURCE_EDIT_GROUP_MS,
+): boolean {
+	if (last === null || last.kind !== "source") return false;
+	if (now < last.at) return false;
+	return now - last.at < windowMs;
+}
+
 export function uniqueObjectKey(parent: Record<string, unknown>, base: string): string {
 	if (!Object.prototype.hasOwnProperty.call(parent, base)) return base;
 	let suffix = 2;

@@ -30,8 +30,15 @@ export interface RecoveryWriteResult {
 
 const KEY_PREFIX = "obsidian-data-editor:recovery:";
 
+/** Key shape used before per-session records were introduced. */
+const LEGACY_SESSION_ID = "legacy-migrated";
+
 function recoveryKey(filePath: string, sessionId: string): string {
 	return `${KEY_PREFIX}${filePath}:${sessionId}`;
+}
+
+function legacyKey(filePath: string): string {
+	return `${KEY_PREFIX}${filePath}`;
 }
 
 function storage(): Storage | null {
@@ -119,6 +126,67 @@ export function writeRecoveryCopy(
 	return { id: `memory:${key}`, durable: false };
 }
 
+interface LegacyRecord {
+	filePath: string;
+	source: string;
+	savedAt: number;
+	reason?: string;
+}
+
+function readLegacyRecord(store: Storage, filePath: string): LegacyRecord | null {
+	try {
+		const raw = store.getItem(legacyKey(filePath));
+		if (!raw) return null;
+		const parsed = JSON.parse(raw) as Partial<LegacyRecord>;
+		if (
+			typeof parsed.filePath !== "string" ||
+			typeof parsed.source !== "string" ||
+			typeof parsed.savedAt !== "number"
+		) {
+			return null;
+		}
+		return {
+			filePath: parsed.filePath,
+			source: parsed.source,
+			savedAt: parsed.savedAt,
+			reason: typeof parsed.reason === "string" ? parsed.reason : "",
+		};
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Upgrade path for drafts stored by the previous recovery format (one key
+ * per file, no session identity). The legacy record is validated, copied
+ * to a versioned session key, and only then removed — and only when the
+ * replacement write is durable. A failed migration leaves the legacy copy
+ * in place and still returns it, so the draft stays discoverable.
+ */
+function migrateLegacyRecord(store: Storage, filePath: string): RecoveryRecord | null {
+	const legacy = readLegacyRecord(store, filePath);
+	if (!legacy) return null;
+	const migrated: RecoveryRecord = {
+		filePath: legacy.filePath,
+		sessionId: LEGACY_SESSION_ID,
+		source: legacy.source,
+		savedAt: legacy.savedAt,
+		reason: legacy.reason ?? "",
+	};
+	try {
+		store.setItem(recoveryKey(filePath, LEGACY_SESSION_ID), JSON.stringify(migrated));
+	} catch {
+		return { ...migrated };
+	}
+	try {
+		store.removeItem(legacyKey(filePath));
+	} catch {
+		// Replacement is durable; a leftover legacy key is harmless because
+		// reads prefer the newest record and migration is idempotent.
+	}
+	return migrated;
+}
+
 export function readRecoveryCopy(filePath: string): RecoveryRecord | null {
 	const store = storage();
 	const candidates: Array<RecoveryRecord | null> = [];
@@ -126,6 +194,7 @@ export function readRecoveryCopy(filePath: string): RecoveryRecord | null {
 		for (const key of storedKeysForFile(store, filePath)) {
 			candidates.push(readStoredRecord(store, key));
 		}
+		candidates.push(migrateLegacyRecord(store, filePath));
 	}
 	for (const key of memoryKeysForFile(filePath)) {
 		candidates.push(memoryFallback.get(key) ?? null);
@@ -154,7 +223,35 @@ export function clearRecoveryForText(filePath: string, diskText: string): void {
 	}
 }
 
-/** Explicit user discard (or test teardown): remove every record for the file. */
+/**
+ * Discard exactly one displayed recovery record, addressed by its session
+ * identity. Other panes' records for the same file survive. A leftover
+ * legacy record holding the same content is removed with it; an unrelated
+ * legacy draft is left alone.
+ */
+export function discardRecoveryRecord(filePath: string, sessionId: string, source: string): void {
+	const key = recoveryKey(filePath, sessionId);
+	const store = storage();
+	if (store) {
+		try {
+			store.removeItem(key);
+		} catch {
+			// Ignore storage failures on cleanup.
+		}
+		try {
+			if (readLegacyRecord(store, filePath)?.source === source) {
+				store.removeItem(legacyKey(filePath));
+			}
+		} catch {
+			// Ignore storage failures on cleanup.
+		}
+	}
+	if (memoryFallback.get(key)?.source === source || memoryFallback.has(key)) {
+		memoryFallback.delete(key);
+	}
+}
+
+/** Explicit user discard-all (or test teardown): remove every record for the file. */
 export function clearAllRecoveryCopies(filePath: string): void {
 	const store = storage();
 	if (store) {
@@ -164,6 +261,11 @@ export function clearAllRecoveryCopies(filePath: string): void {
 			} catch {
 				// Ignore storage failures on cleanup.
 			}
+		}
+		try {
+			store.removeItem(legacyKey(filePath));
+		} catch {
+			// Ignore storage failures on cleanup.
 		}
 	}
 	for (const key of memoryKeysForFile(filePath)) memoryFallback.delete(key);

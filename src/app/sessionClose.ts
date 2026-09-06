@@ -1,11 +1,14 @@
 /**
  * Testable close preparation for a document session.
  *
- * Invariant: teardown is allowed only after the latest draft is persisted,
- * durably recovered, or explicitly discarded. In particular:
+ * Invariant: teardown is allowed only after the latest revision is
+ * persisted, durably recovered, or explicitly discarded. In particular:
  *
  * - A rejected close-time flush must still write a recovery copy; it must
  *   never bypass recovery by throwing past it.
+ * - Validity is evaluated against the exact text being persisted, read
+ *   together with source and revision AFTER the flush — never a boolean
+ *   captured before an await during which the draft could change.
  * - This function never throws: every failure path returns a `CloseResult`.
  * - A `"blocked"` result means no durable copy exists and must not be
  *   treated as permission to destroy the draft.
@@ -17,8 +20,13 @@ import { writeRecoveryCopy } from "./recoveryStore";
 export interface SessionCloseDeps {
 	filePath: string;
 	sessionId: string;
-	canSave: boolean;
-	revision: number;
+	/**
+	 * Evaluate a specific candidate text for persistability (parseable, or
+	 * saving-invalid-source is allowed). Called after the flush against the
+	 * latest draft so validity can never describe a different revision.
+	 */
+	canPersistSource: (source: string) => boolean;
+	getRevision: () => number;
 	getCurrentSource: () => string;
 	getSavedSource: () => string;
 	flush: () => Promise<void>;
@@ -57,13 +65,15 @@ export async function prepareSessionUnload(deps: SessionCloseDeps): Promise<Clos
 		return recover(`Close-time save failed: ${reasonOf(error)}`, deps.getCurrentSource());
 	}
 
+	// Atomic candidate: source, baseline, validity, and revision are all
+	// read after the flush so they describe the same revision.
 	const current = deps.getCurrentSource();
 	if (current === deps.getSavedSource()) {
 		// "Current document is clean" says nothing about a separate,
 		// unresolved recovery draft — never clear recovery records here.
-		return { kind: "saved", revision: deps.revision };
+		return { kind: "saved", revision: deps.getRevision() };
 	}
-	if (!deps.canSave) {
+	if (!deps.canPersistSource(current)) {
 		return recover(
 			"Unsaved source is invalid and saving invalid source is disabled",
 			current,
@@ -80,5 +90,5 @@ export async function prepareSessionUnload(deps: SessionCloseDeps): Promise<Clos
 			deps.getCurrentSource(),
 		);
 	}
-	return { kind: "saved", revision: deps.revision };
+	return { kind: "saved", revision: deps.getRevision() };
 }

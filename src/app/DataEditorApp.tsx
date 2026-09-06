@@ -34,8 +34,8 @@ import {
 } from "./documentOperations";
 import type { CloseResult, PrepareUnloadFn } from "./closeOutcome";
 import {
-	clearAllRecoveryCopies,
 	clearRecoveryForText,
+	discardRecoveryRecord,
 	readRecoveryCopy,
 } from "./recoveryStore";
 import { nextSavedBaseline, prepareSessionUnload } from "./sessionClose";
@@ -45,7 +45,10 @@ import {
 	defaultExpandedIds,
 	EMPTY_SEARCH,
 	findSearchMatches,
+	resolveRevealAnchor,
+	shouldGroupSourceEdit,
 	uniqueObjectKey,
+	type HistoryEditMeta,
 	type SearchResult,
 } from "./treeState";
 
@@ -137,8 +140,29 @@ export default function DataEditorApp({
 		source: string;
 		reason: string;
 		savedAt: number;
+		sessionId: string;
 	} | null>(null);
+
+	/** After discarding one record, offer the next remaining candidate. */
+	const advanceRecoveryNotice = useCallback(() => {
+		try {
+			const next = readRecoveryCopy(filePath);
+			if (next && next.source !== sourceRef.current) {
+				setRecoveryNotice({
+					source: next.source,
+					reason: next.reason,
+					savedAt: next.savedAt,
+					sessionId: next.sessionId,
+				});
+			} else {
+				setRecoveryNotice(null);
+			}
+		} catch {
+			setRecoveryNotice(null);
+		}
+	}, [filePath]);
 	const initializedExpanded = useRef(false);
+	const lastHistoryEditRef = useRef<HistoryEditMeta | null>(null);
 	const revisionRef = useRef(0);
 	const sessionIdRef = useRef<string | null>(null);
 	if (sessionIdRef.current === null) sessionIdRef.current = makeSessionId();
@@ -187,6 +211,7 @@ export default function DataEditorApp({
 		setActiveDocIndex(0);
 		setPendingRootType(null);
 		initializedExpanded.current = false;
+		lastHistoryEditRef.current = null;
 		cancel();
 		// Surface a durable recovery copy left by a previous interrupted
 		// close, so the draft is recoverable instead of silently gone.
@@ -197,6 +222,7 @@ export default function DataEditorApp({
 					source: recovered.source,
 					reason: recovered.reason,
 					savedAt: recovered.savedAt,
+					sessionId: recovered.sessionId,
 				});
 			} else {
 				setRecoveryNotice(null);
@@ -220,13 +246,23 @@ export default function DataEditorApp({
 	const canTree = adapter !== null && parseOk && document?.treeSupported !== false;
 	const dirty = source !== savedSource;
 	const canSave = parseOk || settings.allowSavingInvalidSource;
+	// Validity of the exact candidate text, evaluated after the close flush
+	// so it can never describe a different revision than the saved source.
+	const canPersistSource = useCallback(
+		(candidate: string): boolean => {
+			if (settings.allowSavingInvalidSource) return true;
+			if (!adapter) return false;
+			return adapter.parse(candidate).ok;
+		},
+		[adapter, settings.allowSavingInvalidSource],
+	);
 	const prepareUnload = useCallback(
 		(): Promise<CloseResult> =>
 			prepareSessionUnload({
 				filePath,
 				sessionId: sessionIdRef.current ?? makeSessionId(),
-				canSave,
-				revision: revisionRef.current,
+				canPersistSource,
+				getRevision: () => revisionRef.current,
 				getCurrentSource: () => sourceRef.current,
 				getSavedSource: () => savedSourceRef.current,
 				// Single persistence path: close-time writes go through the
@@ -235,7 +271,7 @@ export default function DataEditorApp({
 				flush,
 				saveNow,
 			}),
-		[canSave, filePath, flush, saveNow],
+		[canPersistSource, filePath, flush, saveNow],
 	);
 
 	useEffect(() => {
@@ -351,6 +387,7 @@ export default function DataEditorApp({
 				return;
 			}
 			setUndoStack((prev) => pushBoundedUndo(prev, source));
+			lastHistoryEditRef.current = { kind: "structured", at: Date.now() };
 			setRedoStack([]);
 			revisionRef.current += 1;
 			setSource(prepared.text);
@@ -375,12 +412,20 @@ export default function DataEditorApp({
 		(next: string) => {
 			// Keep one coherent linear history across tree + source edits so
 			// toolbar undo never silently drops an intervening source edit.
-			// Coalesce keystroke-level source changes: only push when the
-			// previous source is not already the undo top (avoids flooding).
-			setUndoStack((prev) => {
-				if (prev.length > 0 && prev[prev.length - 1] === sourceRef.current) return prev;
-				return pushBoundedUndo(prev, sourceRef.current);
-			});
+			// Consecutive keystrokes within the grouping window form a single
+			// undo transaction instead of one entry per character. The
+			// grouping decision is made eagerly here: state updaters run at
+			// flush time, by which the meta below already describes this
+			// edit rather than the previous push.
+			const now = Date.now();
+			const grouped = shouldGroupSourceEdit(lastHistoryEditRef.current, now);
+			if (!grouped) {
+				setUndoStack((prev) => {
+					if (prev.length > 0 && prev[prev.length - 1] === sourceRef.current) return prev;
+					return pushBoundedUndo(prev, sourceRef.current);
+				});
+			}
+			lastHistoryEditRef.current = { kind: "source", at: now };
 			revisionRef.current += 1;
 			setSource(next);
 			setRedoStack([]);
@@ -402,6 +447,9 @@ export default function DataEditorApp({
 		if (undoStack.length === 0) return;
 		const popped = undoStack[undoStack.length - 1] ?? "";
 		setUndoStack(undoStack.slice(0, -1));
+		// The new undo top has unknown origin; a following burst must start
+		// a fresh transaction rather than grouping with a popped entry.
+		lastHistoryEditRef.current = null;
 		setRedoStack((previous) => pushBoundedUndo(previous, source));
 		revisionRef.current += 1;
 		setSource(popped);
@@ -415,6 +463,7 @@ export default function DataEditorApp({
 		const popped = redoStack[redoStack.length - 1] ?? "";
 		setRedoStack(redoStack.slice(0, -1));
 		setUndoStack((previous) => pushBoundedUndo(previous, source));
+		lastHistoryEditRef.current = { kind: "structured", at: Date.now() };
 		revisionRef.current += 1;
 		setSource(popped);
 		setOperationDiagnostics([]);
@@ -431,7 +480,12 @@ export default function DataEditorApp({
 		setExpandedIds(new Set([ROOT_ID]));
 	}, []);
 
-	const handleSelect = useCallback((node: TreeNode) => setSelectedId(node.id), []);
+	const lastNavRef = useRef<"search" | "select">("select");
+
+	const handleSelect = useCallback((node: TreeNode) => {
+		lastNavRef.current = "select";
+		setSelectedId(node.id);
+	}, []);
 
 	const handleTreeKeyDown = useCallback(
 		(e: KeyboardEvent<HTMLDivElement>) => {
@@ -441,12 +495,18 @@ export default function DataEditorApp({
 				e.preventDefault();
 				const next = idx < 0 ? 0 : Math.min(rows.length - 1, idx + 1);
 				const target = rows[next];
-				if (target) setSelectedId(target.id);
+				if (target) {
+					lastNavRef.current = "select";
+					setSelectedId(target.id);
+				}
 			} else if (e.key === "ArrowUp") {
 				e.preventDefault();
 				const prev = Math.max(0, idx - 1);
 				const target = rows[prev];
-				if (target) setSelectedId(target.id);
+				if (target) {
+					lastNavRef.current = "select";
+					setSelectedId(target.id);
+				}
 			} else if (e.key === "ArrowRight") {
 				if (idx < 0) return;
 				const node = rows[idx];
@@ -558,13 +618,17 @@ export default function DataEditorApp({
 
 	const handleSearchNext = useCallback(() => {
 		if (search.orderedIds.length === 0) return;
+		lastNavRef.current = "search";
 		setSearchIndex((idx) => (idx + 1) % search.orderedIds.length);
 	}, [search.orderedIds.length]);
 
 	const handleSearchPrev = useCallback(() => {
 		if (search.orderedIds.length === 0) return;
+		lastNavRef.current = "search";
 		setSearchIndex((idx) => (idx - 1 + search.orderedIds.length) % search.orderedIds.length);
 	}, [search.orderedIds.length]);
+
+	const revealAnchor = resolveRevealAnchor(lastNavRef.current, selectedId, currentMatchId);
 
 	const handleModeChange = useCallback(
 		(next: ViewMode) => {
@@ -595,6 +659,7 @@ export default function DataEditorApp({
 		}
 		if (prepared.text === source) return;
 		setUndoStack((prev) => pushBoundedUndo(prev, source));
+		lastHistoryEditRef.current = { kind: "structured", at: Date.now() };
 		setRedoStack([]);
 		revisionRef.current += 1;
 		setSource(prepared.text);
@@ -617,7 +682,9 @@ export default function DataEditorApp({
 	const [schemaReloadToken, setSchemaReloadToken] = useState(0);
 
 	useEffect(() => {
-		if (typeof window === "undefined") return;
+		if (typeof window === "undefined" || typeof window.addEventListener !== "function") {
+			return;
+		}
 		const onFocus = () => setSchemaReloadToken((t) => t + 1);
 		window.addEventListener("focus", onFocus);
 		return () => window.removeEventListener("focus", onFocus);
@@ -780,6 +847,7 @@ export default function DataEditorApp({
 						type="button"
 						onClick={() => {
 							setUndoStack((prev) => pushBoundedUndo(prev, source));
+							lastHistoryEditRef.current = { kind: "structured", at: Date.now() };
 							revisionRef.current += 1;
 							setSource(recoveryNotice.source);
 							scheduleIfSavable(recoveryNotice.source);
@@ -791,8 +859,15 @@ export default function DataEditorApp({
 					<button
 						type="button"
 						onClick={() => {
-							clearAllRecoveryCopies(filePath);
-							setRecoveryNotice(null);
+							// Discard only the displayed record; other
+							// panes' drafts survive and the next remaining
+							// candidate is offered afterwards.
+							discardRecoveryRecord(
+								filePath,
+								recoveryNotice.sessionId,
+								recoveryNotice.source,
+							);
+							advanceRecoveryNotice();
 						}}
 					>
 						Discard
@@ -823,6 +898,7 @@ export default function DataEditorApp({
 				}}
 				onModeChange={handleModeChange}
 				onSearchChange={(q) => {
+					lastNavRef.current = "search";
 					setSearchQuery(q);
 					setSearchIndex(0);
 				}}
@@ -848,6 +924,7 @@ export default function DataEditorApp({
 							keyMatchIds={search.keyIds}
 							valueMatchIds={search.valueIds}
 							currentMatchId={currentMatchId}
+							anchorId={revealAnchor}
 							diagnosticsByPathId={diagnosticsByPathId}
 							showYamlAnchors={settings.yamlShowAnchors}
 							getValueAt={getValueAt}
@@ -888,6 +965,8 @@ export default function DataEditorApp({
 						lineWrapping={settings.sourceWrap}
 						diagnostics={parserDiagnostics}
 						onChange={handleSourceChange}
+						onUndo={handleUndo}
+						onRedo={handleRedo}
 						revealRequest={sourceRevealRequest}
 					/>
 				</div>

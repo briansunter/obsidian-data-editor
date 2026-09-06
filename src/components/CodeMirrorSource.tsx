@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { Annotation, Compartment, EditorState, Transaction } from "@codemirror/state";
+import { Annotation, Compartment, EditorState } from "@codemirror/state";
 import {
 	EditorView,
 	crosshairCursor,
@@ -10,12 +10,7 @@ import {
 	lineNumbers,
 	rectangularSelection,
 } from "@codemirror/view";
-import {
-	defaultKeymap,
-	history,
-	historyKeymap,
-	indentWithTab,
-} from "@codemirror/commands";
+import { defaultKeymap, indentWithTab } from "@codemirror/commands";
 import {
 	HighlightStyle,
 	bracketMatching,
@@ -51,6 +46,10 @@ interface CodeMirrorSourceProps {
 	lineWrapping: boolean;
 	diagnostics: NodeDiagnostic[];
 	onChange: (next: string) => void;
+	/** Session-owned undo/redo: the source editor keeps no separate
+	 * history, so Mod-Z / Mod-Shift-Z act on the single shared stack. */
+	onUndo: () => void;
+	onRedo: () => void;
 	revealRequest?: {
 		id: number;
 		location: NonNullable<NodeDiagnostic["location"]>;
@@ -81,24 +80,7 @@ const obsidianHighlightStyle = HighlightStyle.define([
 	{ tag: t.meta, color: "var(--text-faint)" },
 ]);
 
-export function locationToOffset(
-	loc: NodeDiagnostic["location"],
-	doc: EditorState["doc"],
-): number | undefined {
-	if (!loc) return undefined;
-	if (loc.offset !== undefined) {
-		return Math.max(0, Math.min(doc.length, loc.offset));
-	}
-	if (loc.line !== undefined) {
-		const ln = Math.max(1, Math.min(doc.lines, loc.line));
-		const line = doc.line(ln);
-		// Clamp against this line's end so an oversized column cannot spill
-		// into a subsequent line.
-		const col = Math.max(0, Math.min(line.length, (loc.column ?? 1) - 1));
-		return line.from + col;
-	}
-	return undefined;
-}
+import { locationToOffset } from "../model/sourceLocation";
 
 function makeLinter(diagnostics: NodeDiagnostic[]) {
 	return linter((view) => {
@@ -127,12 +109,18 @@ export default function CodeMirrorSource({
 	lineWrapping,
 	diagnostics,
 	onChange,
+	onUndo,
+	onRedo,
 	revealRequest,
 }: CodeMirrorSourceProps) {
 	const containerRef = useRef<HTMLDivElement>(null);
 	const viewRef = useRef<EditorView | null>(null);
 	const onChangeRef = useRef(onChange);
 	onChangeRef.current = onChange;
+	const onUndoRef = useRef(onUndo);
+	onUndoRef.current = onUndo;
+	const onRedoRef = useRef(onRedo);
+	onRedoRef.current = onRedo;
 
 	const indentCompartment = useRef(new Compartment());
 	const wrapCompartment = useRef(new Compartment());
@@ -163,7 +151,6 @@ export default function CodeMirrorSource({
 					lineNumbers(),
 					highlightActiveLineGutter(),
 					highlightActiveLine(),
-					history(),
 					foldGutter(),
 					dropCursor(),
 					EditorState.allowMultipleSelections.of(true),
@@ -184,12 +171,32 @@ export default function CodeMirrorSource({
 					syntaxHighlighting(obsidianHighlightStyle),
 					syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
 					keymap.of([
+						{
+							key: "Mod-z",
+							run: () => {
+								onUndoRef.current();
+								return true;
+							},
+						},
+						{
+							key: "Mod-Shift-z",
+							run: () => {
+								onRedoRef.current();
+								return true;
+							},
+						},
+						{
+							key: "Mod-y",
+							run: () => {
+								onRedoRef.current();
+								return true;
+							},
+						},
 						indentWithTab,
 						...closeBracketsKeymap,
 						...searchKeymap,
 						...completionKeymap,
 						...defaultKeymap,
-						...historyKeymap,
 						...foldKeymap,
 					]),
 					language,
@@ -254,7 +261,7 @@ export default function CodeMirrorSource({
 				anchor: Math.min(view.state.selection.main.anchor, value.length),
 				head: Math.min(view.state.selection.main.head, value.length),
 			},
-			annotations: [parentSync.of(true), Transaction.addToHistory.of(false)],
+			annotations: [parentSync.of(true)],
 		});
 	}, [value]);
 

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
 	clearAllRecoveryCopies,
 	clearRecoveryForText,
+	discardRecoveryRecord,
 	readRecoveryCopy,
 	writeRecoveryCopy,
 } from "../src/app/recoveryStore";
@@ -10,26 +11,30 @@ import { jsonAdapter } from "../src/adapters/jsonAdapter";
 import { yamlAdapter } from "../src/adapters/yamlAdapter";
 import { convertScalarPreserving } from "../src/model/operations";
 import { parseLosslessNumber } from "../src/model/numericFidelity";
-import { computeVisibleWindow } from "../src/app/treeState";
+import { computeVisibleWindow, resolveRevealAnchor } from "../src/app/treeState";
 import type { TreeNode } from "../src/model/tree";
 
 // --- Controllable persistent storage ---------------------------------------
 
 interface FakeStorage extends Storage {
 	data: Map<string, string>;
+	/** Mutable denial flag: methods always consult this object, so tests can
+	 * flip storage health without swapping the backing map. */
+	failWrites: boolean;
 }
 
-function makeFakeStorage(failOnWrite = false): FakeStorage {
+function makeFakeStorage(): FakeStorage {
 	const data = new Map<string, string>();
 	const storage = {
 		data,
+		failWrites: false,
 		get length() {
 			return data.size;
 		},
 		key: (index: number) => [...data.keys()][index] ?? null,
 		getItem: (key: string) => data.get(key) ?? null,
 		setItem: (key: string, value: string) => {
-			if (failOnWrite) throw new Error("storage denied");
+			if (storage.failWrites) throw new Error("storage denied");
 			data.set(key, value);
 		},
 		removeItem: (key: string) => {
@@ -81,8 +86,8 @@ describe("save acknowledgment baseline", () => {
 			const result = await prepareSessionUnload({
 				filePath: file,
 				sessionId: "s1",
-				canSave: true,
-				revision: 7,
+				canPersistSource: () => true,
+				getRevision: () => 7,
 				getCurrentSource: () => "A",
 				getSavedSource: () => acknowledged,
 				flush: () => Promise.resolve(),
@@ -114,8 +119,8 @@ describe("close-time flush failure", () => {
 			const result = await prepareSessionUnload({
 				filePath: file,
 				sessionId: "s1",
-				canSave: true,
-				revision: 1,
+				canPersistSource: () => true,
+				getRevision: () => 1,
 				getCurrentSource: () => '{"dirty":true}',
 				getSavedSource: () => "{}",
 				flush: () => Promise.reject(new Error("flush boom")),
@@ -139,8 +144,8 @@ describe("close-time flush failure", () => {
 			const result = await prepareSessionUnload({
 				filePath: file,
 				sessionId: "s1",
-				canSave: true,
-				revision: 1,
+				canPersistSource: () => true,
+				getRevision: () => 1,
 				getCurrentSource: () => '{"dirty":true}',
 				getSavedSource: () => "{}",
 				flush: () => Promise.reject(new Error("flush boom")),
@@ -160,8 +165,8 @@ describe("close-time flush failure", () => {
 			const result = await prepareSessionUnload({
 				filePath: file,
 				sessionId: "s1",
-				canSave: false,
-				revision: 1,
+				canPersistSource: () => false,
+				getRevision: () => 1,
 				getCurrentSource: () => "{invalid",
 				getSavedSource: () => "{}",
 				flush: () => Promise.reject(new Error("nope")),
@@ -188,8 +193,8 @@ describe("recovery record lifecycle", () => {
 			const result = await prepareSessionUnload({
 				filePath: file,
 				sessionId: "new-session",
-				canSave: true,
-				revision: 2,
+				canPersistSource: () => true,
+				getRevision: () => 2,
 				getCurrentSource: () => '{"disk":true}',
 				getSavedSource: () => '{"disk":true}',
 				flush: () => Promise.resolve(),
@@ -225,7 +230,8 @@ describe("recovery record lifecycle", () => {
 describe("recovery store durability", () => {
 	test("denied storage reports volatile, never durable", () => {
 		const file = freshFile();
-		const fake = makeFakeStorage(true);
+		const fake = makeFakeStorage();
+		fake.failWrites = true;
 		useStorage(fake);
 		try {
 			const res = writeRecoveryCopy(file, "draft", "reason", "s1");
@@ -252,14 +258,19 @@ describe("recovery store durability", () => {
 					reason: "old",
 				}),
 			);
-			// Storage now denies writes; the newer draft lands in memory.
-			const denying = makeFakeStorage(true);
-			denying.data = fake.data;
-			useStorage(denying);
-			writeRecoveryCopy(file, "fresh", "reason", "new");
+			// Assert the fixture actually exposes the stale record before
+			// exercising the code under test.
+			expect(fake.length).toBe(1);
+			expect(fake.getItem(`obsidian-data-editor:recovery:${file}:old`)).not.toBeNull();
+			expect(readRecoveryCopy(file)?.source).toBe("stale");
+			// Storage now denies writes on the SAME object, so the backing
+			// map is shared and the newer draft lands in memory.
+			fake.failWrites = true;
+			const res = writeRecoveryCopy(file, "fresh", "reason", "new");
+			expect(res.durable).toBe(false);
 			expect(readRecoveryCopy(file)?.source).toBe("fresh");
 		} finally {
-			useStorage(fake);
+			fake.failWrites = false;
 			clearAllRecoveryCopies(file);
 		}
 	});
@@ -354,5 +365,137 @@ describe("movable render window", () => {
 		const rows = syntheticRows(10);
 		const windowed = computeVisibleWindow(rows, "r9");
 		expect(windowed.visible).toHaveLength(10);
+	});
+});
+
+// --- P1: validity is evaluated against the exact persisted candidate --------
+
+describe("close validity snapshot", () => {
+	test("valid-to-invalid edit during a delayed flush is recovered, never written", async () => {
+		const file = freshFile();
+		const fake = makeFakeStorage();
+		useStorage(fake);
+		let disk = '{"valid":true}';
+		let current = '{"valid":true}';
+		let releaseFlush!: () => void;
+		const flushGate = new Promise<void>((resolve) => {
+			releaseFlush = resolve;
+		});
+		try {
+			const pending = prepareSessionUnload({
+				filePath: file,
+				sessionId: "s1",
+				canPersistSource: (candidate) => {
+					try {
+						JSON.parse(candidate);
+						return true;
+					} catch {
+						return false;
+					}
+				},
+				getRevision: () => 1,
+				getCurrentSource: () => current,
+				getSavedSource: () => disk,
+				flush: () => flushGate,
+				saveNow: (text) => {
+					disk = text;
+					return Promise.resolve();
+				},
+			});
+			// The draft turns invalid while the flush is still pending.
+			current = "{invalid";
+			releaseFlush();
+			const result = await pending;
+			expect(disk).toBe('{"valid":true}');
+			expect(result.kind).toBe("recovered");
+			expect(readRecoveryCopy(file)?.source).toBe("{invalid");
+		} finally {
+			clearAllRecoveryCopies(file);
+		}
+	});
+});
+
+// --- P1: legacy recovery migration -------------------------------------------
+
+describe("legacy recovery migration", () => {
+	function seedLegacy(file: string, source: string): void {
+		const fake = globalScope.localStorage as FakeStorage;
+		fake.data.set(
+			`obsidian-data-editor:recovery:${file}`,
+			JSON.stringify({ filePath: file, source, savedAt: 5, reason: "old" }),
+		);
+	}
+
+	test("previous-format draft remains discoverable after upgrade", () => {
+		const file = freshFile();
+		const fake = makeFakeStorage();
+		useStorage(fake);
+		try {
+			seedLegacy(file, "legacy-draft");
+			const found = readRecoveryCopy(file);
+			expect(found?.source).toBe("legacy-draft");
+			expect(typeof found?.sessionId).toBe("string");
+			// Successful migration replaces the legacy key with a durable
+			// versioned record.
+			expect(fake.getItem(`obsidian-data-editor:recovery:${file}`)).toBeNull();
+			expect(readRecoveryCopy(file)?.source).toBe("legacy-draft");
+		} finally {
+			clearAllRecoveryCopies(file);
+		}
+	});
+
+	test("failed migration leaves the legacy copy available", () => {
+		const file = freshFile();
+		const fake = makeFakeStorage();
+		useStorage(fake);
+		try {
+			seedLegacy(file, "legacy-draft");
+			fake.failWrites = true;
+			expect(readRecoveryCopy(file)?.source).toBe("legacy-draft");
+			expect(fake.getItem(`obsidian-data-editor:recovery:${file}`)).not.toBeNull();
+		} finally {
+			fake.failWrites = false;
+			clearAllRecoveryCopies(file);
+		}
+	});
+});
+
+// --- P1: discarding one displayed record keeps the others --------------------
+
+describe("per-record discard", () => {
+	test("discarding the displayed draft preserves an unseen one", () => {
+		const file = freshFile();
+		const fake = makeFakeStorage();
+		useStorage(fake);
+		try {
+			writeRecoveryCopy(file, "pane-A-draft", "A failed", "pane-A");
+			writeRecoveryCopy(file, "pane-B-draft", "B failed", "pane-B");
+			const displayed = readRecoveryCopy(file);
+			expect(displayed).not.toBeNull();
+			const displayedSource = displayed?.source ?? "";
+			const displayedSession = displayed?.sessionId ?? "";
+			discardRecoveryRecord(file, displayedSession, displayedSource);
+			const next = readRecoveryCopy(file);
+			expect(next).not.toBeNull();
+			expect(next?.source).not.toBe(displayedSource);
+			expect(["pane-A-draft", "pane-B-draft"]).toContain(next?.source ?? "");
+		} finally {
+			clearAllRecoveryCopies(file);
+		}
+	});
+});
+
+// --- P2: reveal anchor follows the most recent navigation --------------------
+
+describe("resolveRevealAnchor", () => {
+	test("search traversal reveals the current match", () => {
+		expect(resolveRevealAnchor("search", "sel", "match")).toBe("match");
+		expect(resolveRevealAnchor("search", null, "match")).toBe("match");
+	});
+
+	test("keyboard or pointer selection takes control back", () => {
+		expect(resolveRevealAnchor("select", "sel", "match")).toBe("sel");
+		expect(resolveRevealAnchor("select", null, "match")).toBe("match");
+		expect(resolveRevealAnchor("select", "sel", null)).toBe("sel");
 	});
 });

@@ -4,6 +4,8 @@ import {
 	defaultExpandedIds,
 	findSearchMatches,
 	MAX_EXPAND_ALL_DEPTH,
+	shouldGroupSourceEdit,
+	SOURCE_EDIT_GROUP_MS,
 	uniqueObjectKey,
 } from "../src/app/treeState";
 import { ROOT_ID } from "../src/model/path";
@@ -65,5 +67,35 @@ describe("tree session state", () => {
 
 	test("chooses the first available generated object key", () => {
 		expect(uniqueObjectKey({ key: null, key2: null, key3: null }, "key")).toBe("key4");
+	});
+
+	describe("shouldGroupSourceEdit", () => {
+		test("no previous edit starts a new transaction", () => {
+			expect(shouldGroupSourceEdit(null, 1000)).toBe(false);
+		});
+
+		test("keystrokes inside the window join the burst", () => {
+			expect(shouldGroupSourceEdit({ kind: "source", at: 1000 }, 1000)).toBe(true);
+			expect(
+				shouldGroupSourceEdit({ kind: "source", at: 1000 }, 1000 + SOURCE_EDIT_GROUP_MS - 1),
+			).toBe(true);
+		});
+
+		test("the window boundary and expiry start a new transaction", () => {
+			expect(
+				shouldGroupSourceEdit({ kind: "source", at: 1000 }, 1000 + SOURCE_EDIT_GROUP_MS),
+			).toBe(false);
+			expect(
+				shouldGroupSourceEdit({ kind: "source", at: 1000 }, 1000 + SOURCE_EDIT_GROUP_MS + 5000),
+			).toBe(false);
+		});
+
+		test("structured edits break the chain even inside the window", () => {
+			expect(shouldGroupSourceEdit({ kind: "structured", at: 1500 }, 1501)).toBe(false);
+		});
+
+		test("clock skew never groups", () => {
+			expect(shouldGroupSourceEdit({ kind: "source", at: 2000 }, 1000)).toBe(false);
+		});
 	});
 });
