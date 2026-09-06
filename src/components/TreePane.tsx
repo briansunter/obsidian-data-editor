@@ -2,7 +2,11 @@ import { useEffect, useId, useRef, type KeyboardEventHandler } from "react";
 import type { TreeNode } from "../model/tree";
 import type { StructuredValueType } from "../model/operations";
 import type { NodeDiagnostic } from "../model/diagnostics";
+import { computeVisibleWindow, MAX_RENDERED_ROWS } from "../app/treeState";
 import TreeRow from "./TreeRow";
+
+export { MAX_RENDERED_ROWS };
+export type { VisibleRowWindow } from "../app/treeState";
 
 interface TreePaneProps {
 	rows: TreeNode[];
@@ -32,9 +36,6 @@ function treeItemDomId(instanceId: string, id: string): string {
 	return `data-editor-treeitem-${instanceId}-${id}`;
 }
 
-/** Bound per-frame rendering work: a flat 100k-item array must not emit 100k rows. */
-export const MAX_RENDERED_ROWS = 2000;
-
 export default function TreePane(props: TreePaneProps) {
 	const {
 		rows,
@@ -62,14 +63,16 @@ export default function TreePane(props: TreePaneProps) {
 	const treeRef = useRef<HTMLDivElement | null>(null);
 	const treeInstanceId = useId().replace(/:/g, "");
 
+	const anchorId = currentMatchId ?? selectedId;
+	const windowed = computeVisibleWindow(rows, anchorId);
+
 	useEffect(() => {
-		const targetId = currentMatchId ?? selectedId;
-		if (!targetId) return;
+		if (!anchorId) return;
 		const target = treeRef.current?.ownerDocument.getElementById(
-			treeItemDomId(treeInstanceId, targetId),
+			treeItemDomId(treeInstanceId, anchorId),
 		);
 		target?.scrollIntoView({ block: "nearest" });
-	}, [currentMatchId, rows, selectedId, treeInstanceId]);
+	}, [anchorId, rows, selectedId, treeInstanceId, windowed.start]);
 
 	return (
 		<div
@@ -83,10 +86,10 @@ export default function TreePane(props: TreePaneProps) {
 		>
 			{rows.length > MAX_RENDERED_ROWS && (
 				<div className="data-editor-row-budget" role="status">
-					Showing {MAX_RENDERED_ROWS} of {rows.length} rows. Collapse sections or refine search to see more.
+					Showing rows {windowed.start + 1}–{windowed.end + 1} of {rows.length}. Select or search to move the window.
 				</div>
 			)}
-			{rows.slice(0, MAX_RENDERED_ROWS).map((node) => (
+			{windowed.visible.map((node) => (
 				<TreeRow
 					key={node.id}
 					domId={treeItemDomId(treeInstanceId, node.id)}

@@ -25,6 +25,7 @@ import {
 	type NodeDiagnostic,
 	type SourceLocation,
 } from "../model/diagnostics";
+import { isStableNumberToken } from "../model/numericFidelity";
 
 function jsonErrorLocation(message: string, source: string): SourceLocation | undefined {
 	// V8 messages: "Unexpected token } in JSON at position 42 (line 3 column 5)"
@@ -92,31 +93,15 @@ interface JsonStructuralIssue {
 	duplicateKeys: string[];
 }
 
-/** Significant-digit / underflow check on a raw JSON number lexeme. */
+/**
+ * Loss check on a raw JSON number lexeme: unsafe when the exact decimal
+ * value it denotes differs from the exact decimal value serialization
+ * would emit. This catches unsafe integers, over-precise decimals,
+ * underflow to zero, and nonzero subnormal rounding (e.g. `3e-324` →
+ * `5e-324`) with no false positives for ordinary literals like `0.1`.
+ */
 function isLossyNumberToken(token: string): boolean {
-	const n = Number(token);
-	if (!Number.isFinite(n)) return true;
-	const m = /^[+-]?((?:0|[1-9]\d*)(?:\.\d+)?)(?:[eE][+-]?\d+)?$/.exec(token);
-	if (!m) return true;
-	const mantissa = m[1] ?? "";
-	const significant = mantissa.replace(".", "").replace(/^0+/, "").replace(/0+$/, "");
-	// More than 15 significant digits cannot round-trip through binary64.
-	const sigCount = mantissa.replace(".", "").replace(/^0+/, "").length;
-	if (sigCount > 15) return true;
-	if (significant.length === 0) return false;
-	// Underflow: nonzero literal parsed to zero.
-	if (n === 0 && /[1-9]/.test(mantissa)) return true;
-	// Integer outside the safe range loses precision before the tree is built.
-	if (/^[+-]?(?:0|[1-9]\d*)$/.test(token)) {
-		if (!Number.isSafeInteger(n)) return true;
-		try {
-			const bi = BigInt(token);
-			if (BigInt(n) !== bi) return true;
-		} catch {
-			return true;
-		}
-	}
-	return false;
+	return !isStableNumberToken(token);
 }
 
 /**

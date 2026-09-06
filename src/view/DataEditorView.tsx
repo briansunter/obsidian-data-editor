@@ -91,6 +91,7 @@ export class DataEditorView extends FileView {
 				filePath={file.path}
 				settings={settings}
 				loadVaultFile={this.loadVaultFile}
+				watchVaultFile={this.watchVaultFile}
 				onSave={(text) => this.saveToDisk(session, text)}
 				onPrepareUnload={this.setPrepareUnload}
 			/>,
@@ -121,9 +122,15 @@ export class DataEditorView extends FileView {
 		if (!prepare) return null;
 		try {
 			const result = await prepare();
-			if (result.kind === "recovered" || result.kind === "blocked") {
+			if (result.kind === "recovered") {
 				new Notice(
 					`Data Editor preserved your unsaved draft as a recovery copy: ${result.reason}`,
+				);
+			} else if (result.kind === "blocked") {
+				// A blocked outcome establishes NO durable copy — never
+				// claim the draft was preserved.
+				new Notice(
+					`Data Editor could not save or preserve your draft: ${result.reason}`,
 				);
 			}
 			return result;
@@ -133,6 +140,23 @@ export class DataEditorView extends FileView {
 			return { kind: "blocked", reason: detail };
 		}
 	}
+
+	private watchVaultFile = (path: string, listener: () => void): (() => void) => {
+		const refs = [
+			this.app.vault.on("modify", (file) => {
+				if (file.path === path) listener();
+			}),
+			this.app.vault.on("delete", (file) => {
+				if (file.path === path) listener();
+			}),
+			this.app.vault.on("rename", (file) => {
+				if (file.path === path) listener();
+			}),
+		];
+		return () => {
+			for (const ref of refs) this.app.vault.offref(ref);
+		};
+	};
 
 	private loadVaultFile = async (path: string): Promise<string> => {
 		return await this.app.vault.adapter.read(path);

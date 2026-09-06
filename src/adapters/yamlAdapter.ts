@@ -36,6 +36,7 @@ import {
 	type DataPath,
 } from "../model/path";
 import { convertScalarPreserving, type DataOperation } from "../model/operations";
+import { isStableNumberToken } from "../model/numericFidelity";
 import {
 	createDiagnostic,
 	type NodeDiagnostic,
@@ -126,10 +127,11 @@ function yamlNumberSupportsTree(node: Scalar): boolean {
 	if (typeof node.source === "string") {
 		const decimal = /^[+-]?((?:0|[1-9]\d*)(?:\.\d+)?)(?:[eE][+-]?\d+)?$/.exec(node.source);
 		if (!decimal) return false;
-		const mantissa = decimal[1] ?? "";
-		const significantDigits = mantissa.replace(".", "").replace(/^0+/, "");
-		if (significantDigits.length > 15) return false;
-		if (value === 0 && /[1-9]/.test(mantissa)) return false;
+		// Same emitted-literal stability policy as JSON: unsafe when the
+		// denoted decimal differs from what serialization would emit
+		// (covers unsafe integers, over-precise decimals, underflow, and
+		// nonzero subnormal rounding).
+		if (!isStableNumberToken(node.source)) return false;
 	}
 	return !Number.isInteger(value) || Number.isSafeInteger(value);
 }

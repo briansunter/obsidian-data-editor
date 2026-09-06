@@ -33,7 +33,12 @@ import {
 	prepareDocumentSerialization,
 } from "./documentOperations";
 import type { CloseResult, PrepareUnloadFn } from "./closeOutcome";
-import { clearRecoveryCopy, readRecoveryCopy, writeRecoveryCopy } from "./recoveryStore";
+import {
+	clearAllRecoveryCopies,
+	clearRecoveryForText,
+	readRecoveryCopy,
+} from "./recoveryStore";
+import { nextSavedBaseline, prepareSessionUnload } from "./sessionClose";
 import {
 	allExpandedIds,
 	allExpandedIdsWithBudget,
@@ -50,6 +55,7 @@ interface DataEditorAppProps {
 	filePath: string;
 	settings: DataEditorSettings;
 	loadVaultFile?: (path: string) => Promise<string>;
+	watchVaultFile?: (path: string, listener: () => void) => () => void;
 	onSave: (text: string) => Promise<void>;
 	onPrepareUnload?: (prepare: PrepareUnloadFn | null) => void;
 }
@@ -83,12 +89,17 @@ export function byteLengthUtf8(text: string): number {
 	}
 }
 
+function makeSessionId(): string {
+	return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export default function DataEditorApp({
 	initialSource,
 	format,
 	filePath,
 	settings,
 	loadVaultFile,
+	watchVaultFile,
 	onSave,
 	onPrepareUnload,
 }: DataEditorAppProps) {
@@ -129,6 +140,8 @@ export default function DataEditorApp({
 	} | null>(null);
 	const initializedExpanded = useRef(false);
 	const revisionRef = useRef(0);
+	const sessionIdRef = useRef<string | null>(null);
+	if (sessionIdRef.current === null) sessionIdRef.current = makeSessionId();
 	const sourceRef = useRef(initialSource);
 	const savedSourceRef = useRef(initialSource);
 	sourceRef.current = source;
@@ -138,20 +151,18 @@ export default function DataEditorApp({
 		enabled: settings.autoSave,
 		delayMs: settings.autoSaveDelay,
 		onSave: async (text) => {
-			// Route every persistence request through the coordinator. Only
-			// acknowledge the exact snapshot that was written: if the user
-			// typed again while this write was in flight, the newer revision
-			// stays dirty.
+			// Route every persistence request through the coordinator. The
+			// acknowledged baseline is always what actually reached disk —
+			// even when the editor has since moved on (e.g. a slow save
+			// overtaken by an undo). The editor then stays dirty instead of
+			// reporting clean while disk holds a different version.
 			await onSave(text);
-			if (sourceRef.current === text) {
-				setSavedSource(text);
-				clearRecoveryCopy(filePath);
-			} else {
-				// The disk now holds `text` but the editor has moved on; keep
-				// the baseline accurate without marking the newer edit clean.
-				// The newer revision will be saved by its own queued request.
-				setSavedSource((prev) => (prev === text ? text : prev));
-			}
+			const baseline = nextSavedBaseline(savedSourceRef.current, text);
+			savedSourceRef.current = baseline;
+			setSavedSource(baseline);
+			// Only recovery records matching the persisted content are
+			// obsolete; another pane's divergent draft must survive.
+			clearRecoveryForText(filePath, text);
 			setSaveError(null);
 		},
 		onError: (error) => {
@@ -209,39 +220,23 @@ export default function DataEditorApp({
 	const canTree = adapter !== null && parseOk && document?.treeSupported !== false;
 	const dirty = source !== savedSource;
 	const canSave = parseOk || settings.allowSavingInvalidSource;
-	const prepareUnload = useCallback(async (): Promise<CloseResult> => {
-		await flush();
-		const current = sourceRef.current;
-		const saved = savedSourceRef.current;
-		if (current === saved) {
-			clearRecoveryCopy(filePath);
-			return { kind: "saved", revision: revisionRef.current };
-		}
-		if (!canSave) {
-			const reason = "Unsaved source is invalid and saving invalid source is disabled";
-			const recoveryId = writeRecoveryCopy(filePath, current, reason);
-			return { kind: "recovered", recoveryId, reason };
-		}
-		try {
-			// Single persistence path: go through the coordinator-backed
-			// saveNow so close-time writes share ordering/ack semantics with
-			// autosaves instead of bypassing them.
-			await saveNow(current);
-		} catch (error) {
-			const reason = error instanceof Error ? error.message : String(error);
-			const recoveryId = writeRecoveryCopy(filePath, current, reason);
-			return { kind: "recovered", recoveryId, reason };
-		}
-		// saveNow's onSave only marks the exact snapshot clean; re-check in
-		// case the user typed during the flush.
-		if (sourceRef.current !== savedSourceRef.current) {
-			const reason = "Document changed during close; latest draft preserved as recovery copy";
-			const recoveryId = writeRecoveryCopy(filePath, sourceRef.current, reason);
-			return { kind: "recovered", recoveryId, reason };
-		}
-		clearRecoveryCopy(filePath);
-		return { kind: "saved", revision: revisionRef.current };
-	}, [canSave, filePath, flush, saveNow]);
+	const prepareUnload = useCallback(
+		(): Promise<CloseResult> =>
+			prepareSessionUnload({
+				filePath,
+				sessionId: sessionIdRef.current ?? makeSessionId(),
+				canSave,
+				revision: revisionRef.current,
+				getCurrentSource: () => sourceRef.current,
+				getSavedSource: () => savedSourceRef.current,
+				// Single persistence path: close-time writes go through the
+				// coordinator-backed flush/saveNow and share ordering/ack
+				// semantics with autosaves instead of bypassing them.
+				flush,
+				saveNow,
+			}),
+		[canSave, filePath, flush, saveNow],
+	);
 
 	useEffect(() => {
 		onPrepareUnload?.(prepareUnload);
@@ -398,7 +393,9 @@ export default function DataEditorApp({
 
 	const handleSaveNow = useCallback(() => {
 		if (!canSave) return;
-		void saveNow(source);
+		// saveNow reports failures via onError and rethrows for close
+		// preparation; the toolbar path has nothing further to do with them.
+		void saveNow(source).catch(() => undefined);
 	}, [canSave, saveNow, source]);
 
 	const handleUndo = useCallback(() => {
@@ -678,6 +675,13 @@ export default function DataEditorApp({
 		};
 	}, [settings.schemaValidationEnabled, settings.schemaMappingsRaw, filePath, loadVaultFile, schemaReloadToken]);
 
+	useEffect(() => {
+		// Vault-event invalidation: a mapped schema edited in another pane
+		// (same window, no focus change) must still refresh the validator.
+		if (!settings.schemaValidationEnabled || !watchVaultFile || !schemaPath) return;
+		return watchVaultFile(schemaPath, () => setSchemaReloadToken((t) => t + 1));
+	}, [settings.schemaValidationEnabled, watchVaultFile, schemaPath]);
+
 	const schemaDiagnostics = useMemo<NodeDiagnostic[]>(() => {
 		if (!schemaValidator || !document || document.treeSupported === false) return [];
 		const out = validateAgainstSchema(schemaValidator, document.value, format);
@@ -787,7 +791,7 @@ export default function DataEditorApp({
 					<button
 						type="button"
 						onClick={() => {
-							clearRecoveryCopy(filePath);
+							clearAllRecoveryCopies(filePath);
 							setRecoveryNotice(null);
 						}}
 					>

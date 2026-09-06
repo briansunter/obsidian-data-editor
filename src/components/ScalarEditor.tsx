@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type Ref } from "react";
 import type { ValueType } from "../model/tree";
+import { parseLosslessNumber } from "../model/numericFidelity";
 
 interface ScalarEditorProps {
 	valueType: ValueType;
@@ -23,18 +24,13 @@ export default function ScalarEditor({ valueType, value, onCommit, onCancel }: S
 
 	function commit() {
 		if (valueType === "number") {
-			const trimmed = draft.trim();
-			if (trimmed.length === 0) {
-				setError("Enter a number");
-				return;
+			try {
+				const n = parseLosslessNumber(draft);
+				setError(null);
+				onCommit(n);
+			} catch (error) {
+				setError(error instanceof Error ? error.message : String(error));
 			}
-			const n = Number(trimmed);
-			if (!Number.isFinite(n)) {
-				setError(`"${trimmed}" is not a finite number`);
-				return;
-			}
-			setError(null);
-			onCommit(n);
 			return;
 		}
 		if (valueType === "boolean") {
@@ -188,8 +184,11 @@ function inferScalarFromInput(raw: string): unknown {
 		if (Number.isSafeInteger(n)) return n;
 	}
 	if (/^-?\d+\.\d+([eE][+-]?\d+)?$/.test(trimmed) || /^-?\d+[eE][+-]?\d+$/.test(trimmed)) {
-		const n = Number(trimmed);
-		if (Number.isFinite(n)) return n;
+		try {
+			return parseLosslessNumber(trimmed);
+		} catch {
+			return raw;
+		}
 	}
 	return raw;
 }

@@ -1,4 +1,5 @@
 import type { DataPath } from "./path";
+import { parseLosslessNumber } from "./numericFidelity";
 
 export type StructuredScalar = string | number | boolean | null;
 export type StructuredValue = StructuredScalar | StructuredValue[] | { [key: string]: StructuredValue };
@@ -77,9 +78,11 @@ export function convertScalarPreserving(value: unknown, nextType: StructuredValu
 	if (current === "boolean" && nextType === "number") return { value: (value as boolean) ? 1 : 0, lossy: false };
 	if (current === "number" && nextType === "boolean") return { value: (value as number) !== 0, lossy: false };
 	if (current === "string" && nextType === "number") {
-		const n = Number(value);
-		if (Number.isFinite(n)) return { value: n, lossy: false };
-		throw new Error(`Cannot convert ${JSON.stringify(value)} to a number without data loss`);
+		try {
+			return { value: parseLosslessNumber(value as string), lossy: false };
+		} catch {
+			throw new Error(`Cannot convert ${JSON.stringify(value)} to a number without data loss`);
+		}
 	}
 	if (current === "string" && nextType === "boolean") {
 		const s = String(value).trim().toLowerCase();

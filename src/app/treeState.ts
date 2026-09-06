@@ -149,6 +149,35 @@ export function findSearchMatches(rows: TreeNode[], query: string): SearchResult
 	return { keyIds, valueIds, orderedIds, ancestors, partial };
 }
 
+/** Bound per-frame rendering work: a flat 100k-item array must not emit 100k rows. */
+export const MAX_RENDERED_ROWS = 2000;
+
+export interface VisibleRowWindow {
+	visible: TreeNode[];
+	start: number;
+	end: number;
+}
+
+/**
+ * Movable rendering window (not a fixed prefix): the window recenters on
+ * the selected / current-search-match row so matches beyond the budget
+ * stay reachable via search and keyboard navigation.
+ */
+export function computeVisibleWindow(
+	rows: TreeNode[],
+	anchorId: string | null,
+	maxRows: number = MAX_RENDERED_ROWS,
+): VisibleRowWindow {
+	if (rows.length <= maxRows) {
+		return { visible: rows, start: 0, end: rows.length - 1 };
+	}
+	const anchorIndex = anchorId ? rows.findIndex((row) => row.id === anchorId) : -1;
+	const center = anchorIndex >= 0 ? anchorIndex : 0;
+	const start = Math.min(Math.max(0, center - Math.floor(maxRows / 2)), rows.length - maxRows);
+	const visible = rows.slice(start, start + maxRows);
+	return { visible, start, end: start + visible.length - 1 };
+}
+
 export function uniqueObjectKey(parent: Record<string, unknown>, base: string): string {
 	if (!Object.prototype.hasOwnProperty.call(parent, base)) return base;
 	let suffix = 2;

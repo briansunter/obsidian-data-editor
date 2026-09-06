@@ -56,6 +56,9 @@ export function useAutoSave({ enabled, delayMs, onSave, onError }: AutoSaveOptio
 			await coordinatorRef.current?.save(text);
 		} catch (error) {
 			reportError(error);
+			// Rethrow so close preparation can route the failed draft to
+			// recovery instead of treating it as persisted.
+			throw error;
 		}
 	}, [cancel, reportError]);
 

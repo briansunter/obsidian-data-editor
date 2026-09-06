@@ -1,0 +1,358 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+	clearAllRecoveryCopies,
+	clearRecoveryForText,
+	readRecoveryCopy,
+	writeRecoveryCopy,
+} from "../src/app/recoveryStore";
+import { nextSavedBaseline, prepareSessionUnload } from "../src/app/sessionClose";
+import { jsonAdapter } from "../src/adapters/jsonAdapter";
+import { yamlAdapter } from "../src/adapters/yamlAdapter";
+import { convertScalarPreserving } from "../src/model/operations";
+import { parseLosslessNumber } from "../src/model/numericFidelity";
+import { computeVisibleWindow } from "../src/app/treeState";
+import type { TreeNode } from "../src/model/tree";
+
+// --- Controllable persistent storage ---------------------------------------
+
+interface FakeStorage extends Storage {
+	data: Map<string, string>;
+}
+
+function makeFakeStorage(failOnWrite = false): FakeStorage {
+	const data = new Map<string, string>();
+	const storage = {
+		data,
+		get length() {
+			return data.size;
+		},
+		key: (index: number) => [...data.keys()][index] ?? null,
+		getItem: (key: string) => data.get(key) ?? null,
+		setItem: (key: string, value: string) => {
+			if (failOnWrite) throw new Error("storage denied");
+			data.set(key, value);
+		},
+		removeItem: (key: string) => {
+			data.delete(key);
+		},
+		clear: () => data.clear(),
+	};
+	return storage as FakeStorage;
+}
+
+const globalScope = globalThis as Record<string, unknown>;
+const originalLocalStorage = globalScope.localStorage;
+
+function useStorage(storage: FakeStorage | undefined): void {
+	if (storage === undefined) delete globalScope.localStorage;
+	else globalScope.localStorage = storage;
+}
+
+afterEach(() => {
+	globalScope.localStorage = originalLocalStorage;
+});
+
+let fileSeq = 0;
+function freshFile(): string {
+	fileSeq += 1;
+	return `review2-${fileSeq}-${Date.now()}.json`;
+}
+
+// --- P1: save acknowledgment reflects what reached disk --------------------
+
+describe("save acknowledgment baseline", () => {
+	test("delayed save completing after an undo marks the editor dirty, not clean", () => {
+		// Open A; edit to B; slow manual save of B starts; undo back to A
+		// before it ends; save B completes. Disk holds B, editor holds A.
+		let savedBaseline = "A";
+		savedBaseline = nextSavedBaseline(savedBaseline, "B");
+		expect(savedBaseline).toBe("B");
+		const editorText = "A";
+		expect(editorText !== savedBaseline).toBe(true); // still dirty
+	});
+
+	test("close after that sequence persists the reverted draft", async () => {
+		const file = freshFile();
+		const fake = makeFakeStorage();
+		useStorage(fake);
+		try {
+			let disk = "B";
+			let acknowledged = "B";
+			const result = await prepareSessionUnload({
+				filePath: file,
+				sessionId: "s1",
+				canSave: true,
+				revision: 7,
+				getCurrentSource: () => "A",
+				getSavedSource: () => acknowledged,
+				flush: () => Promise.resolve(),
+				saveNow: (text) => {
+					disk = text;
+					// Mirror the App's onSave acknowledgment: the baseline
+					// becomes whatever actually reached disk.
+					acknowledged = nextSavedBaseline(acknowledged, text);
+					return Promise.resolve();
+				},
+			});
+			expect(result.kind).toBe("saved");
+			expect(disk).toBe("A");
+		} finally {
+			clearAllRecoveryCopies(file);
+		}
+	});
+});
+
+// --- P1: close-time flush failure still recovers ----------------------------
+
+describe("close-time flush failure", () => {
+	test("rejected flush writes a recovery copy instead of bypassing it", async () => {
+		const file = freshFile();
+		const fake = makeFakeStorage();
+		useStorage(fake);
+		try {
+			let saveCalls = 0;
+			const result = await prepareSessionUnload({
+				filePath: file,
+				sessionId: "s1",
+				canSave: true,
+				revision: 1,
+				getCurrentSource: () => '{"dirty":true}',
+				getSavedSource: () => "{}",
+				flush: () => Promise.reject(new Error("flush boom")),
+				saveNow: () => {
+					saveCalls += 1;
+					return Promise.resolve();
+				},
+			});
+			expect(result.kind).toBe("recovered");
+			expect(saveCalls).toBe(0);
+			expect(readRecoveryCopy(file)?.source).toBe('{"dirty":true}');
+		} finally {
+			clearAllRecoveryCopies(file);
+		}
+	});
+
+	test("flush failure with denied storage reports blocked, not recovered", async () => {
+		const file = freshFile();
+		useStorage(undefined); // no persistent storage anywhere
+		try {
+			const result = await prepareSessionUnload({
+				filePath: file,
+				sessionId: "s1",
+				canSave: true,
+				revision: 1,
+				getCurrentSource: () => '{"dirty":true}',
+				getSavedSource: () => "{}",
+				flush: () => Promise.reject(new Error("flush boom")),
+				saveNow: () => Promise.resolve(),
+			});
+			// Volatile-only retention must not authorize teardown as success.
+			expect(result.kind).toBe("blocked");
+		} finally {
+			clearAllRecoveryCopies(file);
+		}
+	});
+
+	test("prepareSessionUnload never throws, even when everything fails", async () => {
+		const file = freshFile();
+		useStorage(undefined);
+		try {
+			const result = await prepareSessionUnload({
+				filePath: file,
+				sessionId: "s1",
+				canSave: false,
+				revision: 1,
+				getCurrentSource: () => "{invalid",
+				getSavedSource: () => "{}",
+				flush: () => Promise.reject(new Error("nope")),
+				saveNow: () => Promise.reject(new Error("nope")),
+			});
+			expect(result.kind).toBe("blocked");
+		} finally {
+			clearAllRecoveryCopies(file);
+		}
+	});
+});
+
+// --- P1: recovery lifecycle --------------------------------------------------
+
+describe("recovery record lifecycle", () => {
+	test("clean close with an unresolved banner keeps the recovery draft", async () => {
+		const file = freshFile();
+		const fake = makeFakeStorage();
+		useStorage(fake);
+		try {
+			writeRecoveryCopy(file, '{"recovered":true}', "earlier failure", "old-session");
+			// Reopen: disk version D displayed, banner offers R. Close the
+			// file without choosing Restore or Discard; D is clean.
+			const result = await prepareSessionUnload({
+				filePath: file,
+				sessionId: "new-session",
+				canSave: true,
+				revision: 2,
+				getCurrentSource: () => '{"disk":true}',
+				getSavedSource: () => '{"disk":true}',
+				flush: () => Promise.resolve(),
+				saveNow: () => Promise.resolve(),
+			});
+			expect(result.kind).toBe("saved");
+			expect(readRecoveryCopy(file)?.source).toBe('{"recovered":true}');
+		} finally {
+			clearAllRecoveryCopies(file);
+		}
+	});
+
+	test("persisting the recovered content clears only that record", async () => {
+		const file = freshFile();
+		const fake = makeFakeStorage();
+		useStorage(fake);
+		try {
+			expect(readRecoveryCopy(file)).toBeNull();
+			clearRecoveryForText(file, '{"unrelated":1}');
+			writeRecoveryCopy(file, '{"recovered":true}', "failure", "s1");
+			clearRecoveryForText(file, '{"unrelated":1}');
+			expect(readRecoveryCopy(file)?.source).toBe('{"recovered":true}');
+			clearRecoveryForText(file, '{"recovered":true}');
+			expect(readRecoveryCopy(file)).toBeNull();
+		} finally {
+			clearAllRecoveryCopies(file);
+		}
+	});
+});
+
+// --- P1: recovery store durability and isolation -----------------------------
+
+describe("recovery store durability", () => {
+	test("denied storage reports volatile, never durable", () => {
+		const file = freshFile();
+		const fake = makeFakeStorage(true);
+		useStorage(fake);
+		try {
+			const res = writeRecoveryCopy(file, "draft", "reason", "s1");
+			expect(res.durable).toBe(false);
+			// Volatile copy is still readable while the process lives.
+			expect(readRecoveryCopy(file)?.source).toBe("draft");
+		} finally {
+			clearAllRecoveryCopies(file);
+		}
+	});
+
+	test("a newer fallback copy shadows a stale persistent record", () => {
+		const file = freshFile();
+		const fake = makeFakeStorage();
+		useStorage(fake);
+		try {
+			fake.data.set(
+				`obsidian-data-editor:recovery:${file}:old`,
+				JSON.stringify({
+					filePath: file,
+					sessionId: "old",
+					source: "stale",
+					savedAt: 1,
+					reason: "old",
+				}),
+			);
+			// Storage now denies writes; the newer draft lands in memory.
+			const denying = makeFakeStorage(true);
+			denying.data = fake.data;
+			useStorage(denying);
+			writeRecoveryCopy(file, "fresh", "reason", "new");
+			expect(readRecoveryCopy(file)?.source).toBe("fresh");
+		} finally {
+			useStorage(fake);
+			clearAllRecoveryCopies(file);
+		}
+	});
+
+	test("two panes keep isolated drafts; ack of one keeps the other", () => {
+		const file = freshFile();
+		const fake = makeFakeStorage();
+		useStorage(fake);
+		try {
+			writeRecoveryCopy(file, "pane-A-draft", "A failed", "pane-A");
+			writeRecoveryCopy(file, "pane-B-draft", "B failed", "pane-B");
+			const latest = readRecoveryCopy(file);
+			expect(latest).not.toBeNull();
+			expect(["pane-A-draft", "pane-B-draft"]).toContain(latest?.source ?? "");
+			// Pane A persists its draft: only A's record is obsolete.
+			clearRecoveryForText(file, "pane-A-draft");
+			expect(readRecoveryCopy(file)?.source).toBe("pane-B-draft");
+		} finally {
+			clearAllRecoveryCopies(file);
+		}
+	});
+});
+
+// --- P1: numeric fidelity across parsing, conversion, input ------------------
+
+describe("numeric fidelity policy", () => {
+	test("nonzero subnormal rounding is source-only", () => {
+		expect(jsonAdapter.parse('{"value":3e-324,"other":0}').document?.treeSupported).toBe(false);
+		expect(jsonAdapter.parse('{"value":9e-324,"other":0}').document?.treeSupported).toBe(false);
+	});
+
+	test("ordinary and formatting-only literals stay tree-editable", () => {
+		expect(jsonAdapter.parse('{"v":0.1}').document?.treeSupported ?? true).not.toBe(false);
+		expect(jsonAdapter.parse('{"v":1e3}').document?.treeSupported ?? true).not.toBe(false);
+		expect(jsonAdapter.parse('{"v":5e-324}').document?.treeSupported ?? true).not.toBe(false);
+		expect(jsonAdapter.parse('{"v":42}').document?.treeSupported ?? true).not.toBe(false);
+	});
+
+	test("yaml subnormal rounding is source-only, ordinary decimals are not", () => {
+		expect(yamlAdapter.parse("v: 3e-324\n").document?.treeSupported).toBe(false);
+		expect(yamlAdapter.parse("v: 0.1\n").document?.treeSupported ?? true).not.toBe(false);
+	});
+
+	test("unsafe numeric strings are refused by conversion, not rounded", () => {
+		expect(() => convertScalarPreserving("9007199254740993", "number")).toThrow();
+		expect(() => convertScalarPreserving("3e-324", "number")).toThrow();
+		expect(() => convertScalarPreserving("1e-400", "number")).toThrow();
+		expect(() => parseLosslessNumber("9007199254740993")).toThrow();
+		expect(parseLosslessNumber("42")).toBe(42);
+		expect(parseLosslessNumber("0.1")).toBe(0.1);
+	});
+});
+
+// --- P2: render window keeps distant matches reachable -----------------------
+
+function syntheticRows(count: number): TreeNode[] {
+	const rows: TreeNode[] = [];
+	for (let i = 0; i < count; i++) {
+		rows.push({
+			id: `r${i}`,
+			path: { format: "json", segments: [{ type: "index", index: i }] },
+			parentId: "$",
+			depth: 1,
+			kind: "scalar",
+			key: null,
+			index: i,
+			valueType: "number",
+			valuePreview: String(i),
+			childCount: 0,
+			expandable: false,
+		});
+	}
+	return rows;
+}
+
+describe("movable render window", () => {
+	test("a match beyond row 2000 is rendered when it is the anchor", () => {
+		const rows = syntheticRows(3000);
+		const windowed = computeVisibleWindow(rows, "r2500");
+		expect(windowed.visible.some((row) => row.id === "r2500")).toBe(true);
+		expect(windowed.visible.length).toBeLessThanOrEqual(2000);
+	});
+
+	test("without an anchor the window starts at the top", () => {
+		const rows = syntheticRows(3000);
+		const windowed = computeVisibleWindow(rows, null);
+		expect(windowed.start).toBe(0);
+		expect(windowed.visible).toHaveLength(2000);
+	});
+
+	test("small trees render fully", () => {
+		const rows = syntheticRows(10);
+		const windowed = computeVisibleWindow(rows, "r9");
+		expect(windowed.visible).toHaveLength(10);
+	});
+});
