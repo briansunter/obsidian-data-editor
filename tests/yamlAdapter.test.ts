@@ -928,7 +928,7 @@ describe("yamlAdapter convert-node", () => {
 		expect(parse(yamlAdapter.serialize(inserted.document, opts).text).value).toEqual({ a: { child: 1 } });
 	});
 
-	test("scalar key conversion to string", () => {
+	test("scalar key conversion to string preserves content", () => {
 		const doc = parse("a: 1\n");
 		const r = yamlAdapter.applyOperation(doc, {
 			type: "convert-node",
@@ -936,7 +936,31 @@ describe("yamlAdapter convert-node", () => {
 			nextType: "string",
 		});
 		expect(r.ok).toBe(true);
-		expect(r.document.value).toEqual({ a: "" });
+		expect(r.document.value).toEqual({ a: "1" });
+	});
+
+	test("converting to the current type is an identity operation", () => {
+		const doc = parse("a: 1\n");
+		const r = yamlAdapter.applyOperation(doc, {
+			type: "convert-node",
+			path: segs({ type: "key", key: "a" }),
+			nextType: "number",
+		});
+		expect(r.ok).toBe(true);
+		expect(r.document.value).toEqual({ a: 1 });
+		expect(r.lossiness).toBeUndefined();
+		expect(yamlAdapter.serialize(r.document, opts).text).toBe("a: 1\n");
+	});
+
+	test("numeric string converts to number", () => {
+		const doc = parse('a: "42"\n');
+		const r = yamlAdapter.applyOperation(doc, {
+			type: "convert-node",
+			path: segs({ type: "key", key: "a" }),
+			nextType: "number",
+		});
+		expect(r.ok).toBe(true);
+		expect(r.document.value).toEqual({ a: 42 });
 	});
 
 	test("scalar key conversion to object replaces value (lossy)", () => {
@@ -957,15 +981,22 @@ describe("yamlAdapter convert-node", () => {
 		expect(r.lossiness).toBeDefined();
 	});
 
-	test("convert root scalar updates the value in place", () => {
-		const doc = parse("hello\n");
+	test("convert root scalar preserves content", () => {
+		const doc = parse('"42"\n');
 		const r = yamlAdapter.applyOperation(doc, { type: "convert-node", path: root(), nextType: "number" });
 		expect(r.ok).toBe(true);
-		expect(r.document.value).toBe(0);
+		expect(r.document.value).toBe(42);
+	});
+
+	test("non-numeric string to number is refused, not reset", () => {
+		const doc = parse("hello\n");
+		const r = yamlAdapter.applyOperation(doc, { type: "convert-node", path: root(), nextType: "number" });
+		expect(r.ok).toBe(false);
+		expect(yamlAdapter.serialize(doc, opts).text).toBe("hello\n");
 	});
 
 	test("drops an incompatible explicit scalar tag when convert-node changes its type", () => {
-		const doc = parse("value: !!str before\n");
+		const doc = parse('value: !!str "42"\n');
 		const r = yamlAdapter.applyOperation(doc, {
 			type: "convert-node",
 			path: segs({ type: "key", key: "value" }),
@@ -976,10 +1007,10 @@ describe("yamlAdapter convert-node", () => {
 		const text = yamlAdapter.serialize(r.document, opts).text;
 		expect(text).not.toContain("!!str");
 		expect(parse(text).value).toEqual(r.document.value);
-		expect(parse(text).value).toEqual({ value: 0 });
+		expect(parse(text).value).toEqual({ value: 42 });
 	});
 
-	test("preserves a compatible explicit scalar tag during convert-node", () => {
+	test("converting to the current type preserves a compatible explicit scalar tag", () => {
 		const doc = parse("value: !!int 42\n");
 		const r = yamlAdapter.applyOperation(doc, {
 			type: "convert-node",
@@ -989,8 +1020,8 @@ describe("yamlAdapter convert-node", () => {
 		expect(r.ok).toBe(true);
 		expect(r.lossiness).toBeUndefined();
 		const text = yamlAdapter.serialize(r.document, opts).text;
-		expect(text).toContain("!!int 0");
-		expect(parse(text).value).toEqual({ value: 0 });
+		expect(text).toContain("!!int 42");
+		expect(parse(text).value).toEqual({ value: 42 });
 	});
 
 	test("rejects convert-node for a missing map key without creating it", () => {

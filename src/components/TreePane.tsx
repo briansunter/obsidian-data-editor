@@ -32,6 +32,9 @@ function treeItemDomId(instanceId: string, id: string): string {
 	return `data-editor-treeitem-${instanceId}-${id}`;
 }
 
+/** Bound per-frame rendering work: a flat 100k-item array must not emit 100k rows. */
+export const MAX_RENDERED_ROWS = 2000;
+
 export default function TreePane(props: TreePaneProps) {
 	const {
 		rows,
@@ -78,10 +81,16 @@ export default function TreePane(props: TreePaneProps) {
 			tabIndex={0}
 			onKeyDown={onKeyDown}
 		>
-			{rows.map((node) => (
+			{rows.length > MAX_RENDERED_ROWS && (
+				<div className="data-editor-row-budget" role="status">
+					Showing {MAX_RENDERED_ROWS} of {rows.length} rows. Collapse sections or refine search to see more.
+				</div>
+			)}
+			{rows.slice(0, MAX_RENDERED_ROWS).map((node) => (
 				<TreeRow
 					key={node.id}
 					domId={treeItemDomId(treeInstanceId, node.id)}
+					menuIdPrefix={treeInstanceId}
 					node={node}
 					getCurrentValue={() => getValueAt(node)}
 					selected={selectedId === node.id}

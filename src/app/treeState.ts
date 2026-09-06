@@ -17,6 +17,8 @@ export interface SearchResult {
 	valueIds: Set<string>;
 	orderedIds: string[];
 	ancestors: Set<string>;
+	/** True when expansion/depth budgets stopped the traversal early. */
+	partial: boolean;
 }
 
 export const EMPTY_SEARCH: SearchResult = {
@@ -24,7 +26,10 @@ export const EMPTY_SEARCH: SearchResult = {
 	valueIds: new Set(),
 	orderedIds: [],
 	ancestors: new Set(),
+	partial: false,
 };
+
+export const MAX_SEARCH_ROWS = 20_000;
 
 export function defaultExpandedIds(value: unknown, format: DataFormat, depth: number): Set<string> {
 	const ids = new Set<string>([ROOT_ID]);
@@ -51,15 +56,27 @@ export function defaultExpandedIds(value: unknown, format: DataFormat, depth: nu
 	return ids;
 }
 
-export function allExpandedIds(value: unknown, format: DataFormat): Set<string> {
+export function allExpandedIdsWithBudget(
+	value: unknown,
+	format: DataFormat,
+): { ids: Set<string>; truncated: boolean } {
 	const ids = new Set<string>([ROOT_ID]);
 	const seen = new WeakSet<object>();
 	const pending: Array<{ current: unknown; path: DataPath; depth: number }> = [
 		{ current: value, path: pathRoot(format), depth: 0 },
 	];
-	while (pending.length > 0 && ids.size < MAX_EXPAND_ALL_IDS) {
+	let truncated = false;
+	while (pending.length > 0) {
+		if (ids.size >= MAX_EXPAND_ALL_IDS) {
+			truncated = true;
+			break;
+		}
 		const frame = pending.pop();
-		if (!frame || frame.depth > MAX_EXPAND_ALL_DEPTH) continue;
+		if (!frame) continue;
+		if (frame.depth > MAX_EXPAND_ALL_DEPTH) {
+			truncated = true;
+			continue;
+		}
 		const { current, path, depth } = frame;
 		const valueType = classifyValue(current);
 		if (valueType !== "object" && valueType !== "array") continue;
@@ -89,7 +106,11 @@ export function allExpandedIds(value: unknown, format: DataFormat): Set<string> 
 			}
 		}
 	}
-	return ids;
+	return { ids, truncated };
+}
+
+export function allExpandedIds(value: unknown, format: DataFormat): Set<string> {
+	return allExpandedIdsWithBudget(value, format).ids;
 }
 
 /** Search the Adapter's TreeNode projection so format-specific semantics stay authoritative. */
@@ -100,12 +121,18 @@ export function findSearchMatches(rows: TreeNode[], query: string): SearchResult
 	const valueIds = new Set<string>();
 	const orderedIds: string[] = [];
 	const ancestors = new Set<string>();
+	const partial = rows.length >= MAX_SEARCH_ROWS;
 	const byId = new Map(rows.map((row) => [row.id, row]));
-	for (const row of rows) {
+	const limit = Math.min(rows.length, MAX_SEARCH_ROWS);
+	for (let i = 0; i < limit; i++) {
+		const row = rows[i];
+		if (!row) continue;
 		const keyHit = row.key !== null && row.key.toLowerCase().includes(normalizedQuery);
 		const pathString = pathToJsonPointer(row.path).toLowerCase();
 		const pathHit = pathString.length > 0 && pathString.includes(normalizedQuery);
-		const valueHit = row.kind === "scalar" && row.valuePreview.toLowerCase().includes(normalizedQuery);
+		// Search the full semantic value, not the truncated display preview.
+		const haystack = (row.searchText ?? row.valuePreview).toLowerCase();
+		const valueHit = row.kind === "scalar" && haystack.includes(normalizedQuery);
 		if (keyHit || pathHit) keyIds.add(row.id);
 		if (valueHit) valueIds.add(row.id);
 		if (keyHit || valueHit || pathHit) {
@@ -119,7 +146,7 @@ export function findSearchMatches(rows: TreeNode[], query: string): SearchResult
 			}
 		}
 	}
-	return { keyIds, valueIds, orderedIds, ancestors };
+	return { keyIds, valueIds, orderedIds, ancestors, partial };
 }
 
 export function uniqueObjectKey(parent: Record<string, unknown>, base: string): string {

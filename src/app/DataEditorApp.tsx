@@ -22,8 +22,9 @@ import PendingRootEditor from "../components/PendingRootEditor";
 import { copyText } from "../utils/clipboard";
 import {
 	buildSchemaRegistry,
-	parseSchemaMappings,
+	parseSchemaMappingsWithDiagnostics,
 } from "../schema/schemaRegistry";
+import { createDiagnostic } from "../model/diagnostics";
 import { compileSchema, validateAgainstSchema } from "../schema/ajvValidator";
 import type { ValidateFunction } from "ajv";
 import type { NodeDiagnostic } from "../model/diagnostics";
@@ -31,8 +32,11 @@ import {
 	prepareDocumentOperation,
 	prepareDocumentSerialization,
 } from "./documentOperations";
+import type { CloseResult, PrepareUnloadFn } from "./closeOutcome";
+import { clearRecoveryCopy, readRecoveryCopy, writeRecoveryCopy } from "./recoveryStore";
 import {
 	allExpandedIds,
+	allExpandedIdsWithBudget,
 	defaultExpandedIds,
 	EMPTY_SEARCH,
 	findSearchMatches,
@@ -47,13 +51,36 @@ interface DataEditorAppProps {
 	settings: DataEditorSettings;
 	loadVaultFile?: (path: string) => Promise<string>;
 	onSave: (text: string) => Promise<void>;
-	onPrepareUnload?: (prepare: (() => Promise<void>) | null) => void;
+	onPrepareUnload?: (prepare: PrepareUnloadFn | null) => void;
 }
 
 function pickAdapter(format: DataFormat): DataDocumentAdapter | null {
 	if (format === "json") return jsonAdapter;
 	if (format === "yaml") return yamlAdapter;
 	return null;
+}
+
+const MAX_UNDO_ENTRIES = 100;
+const MAX_UNDO_BYTES = 5 * 1024 * 1024;
+
+/** Bounded history: count cap + byte budget so huge docs can't grow memory unbounded. */
+function pushBoundedUndo(stack: string[], entry: string): string[] {
+	const next = [...stack, entry];
+	while (next.length > MAX_UNDO_ENTRIES) next.shift();
+	let bytes = next.reduce((sum, s) => sum + s.length * 2, 0);
+	while (next.length > 1 && bytes > MAX_UNDO_BYTES) {
+		const removed = next.shift();
+		bytes -= (removed?.length ?? 0) * 2;
+	}
+	return next;
+}
+
+export function byteLengthUtf8(text: string): number {
+	try {
+		return new TextEncoder().encode(text).length;
+	} catch {
+		return text.length;
+	}
 }
 
 export default function DataEditorApp({
@@ -95,14 +122,36 @@ export default function DataEditorApp({
 	} | null>(null);
 	const nextRevealRequestId = useRef(0);
 	const [pendingRootType, setPendingRootType] = useState<"object" | "array" | null>(null);
+	const [recoveryNotice, setRecoveryNotice] = useState<{
+		source: string;
+		reason: string;
+		savedAt: number;
+	} | null>(null);
 	const initializedExpanded = useRef(false);
+	const revisionRef = useRef(0);
+	const sourceRef = useRef(initialSource);
+	const savedSourceRef = useRef(initialSource);
+	sourceRef.current = source;
+	savedSourceRef.current = savedSource;
 
 	const { scheduleSave, saveNow, cancel, flush } = useAutoSave({
 		enabled: settings.autoSave,
 		delayMs: settings.autoSaveDelay,
 		onSave: async (text) => {
+			// Route every persistence request through the coordinator. Only
+			// acknowledge the exact snapshot that was written: if the user
+			// typed again while this write was in flight, the newer revision
+			// stays dirty.
 			await onSave(text);
-			setSavedSource(text);
+			if (sourceRef.current === text) {
+				setSavedSource(text);
+				clearRecoveryCopy(filePath);
+			} else {
+				// The disk now holds `text` but the editor has moved on; keep
+				// the baseline accurate without marking the newer edit clean.
+				// The newer revision will be saved by its own queued request.
+				setSavedSource((prev) => (prev === text ? text : prev));
+			}
 			setSaveError(null);
 		},
 		onError: (error) => {
@@ -113,6 +162,9 @@ export default function DataEditorApp({
 	useEffect(() => {
 		setSource(initialSource);
 		setSavedSource(initialSource);
+		sourceRef.current = initialSource;
+		savedSourceRef.current = initialSource;
+		revisionRef.current += 1;
 		setExpandedIds(new Set([ROOT_ID]));
 		setSelectedId(null);
 		setUndoStack([]);
@@ -125,7 +177,23 @@ export default function DataEditorApp({
 		setPendingRootType(null);
 		initializedExpanded.current = false;
 		cancel();
-	}, [initialSource, cancel]);
+		// Surface a durable recovery copy left by a previous interrupted
+		// close, so the draft is recoverable instead of silently gone.
+		try {
+			const recovered = readRecoveryCopy(filePath);
+			if (recovered && recovered.source !== initialSource) {
+				setRecoveryNotice({
+					source: recovered.source,
+					reason: recovered.reason,
+					savedAt: recovered.savedAt,
+				});
+			} else {
+				setRecoveryNotice(null);
+			}
+		} catch {
+			setRecoveryNotice(null);
+		}
+	}, [initialSource, filePath, cancel]);
 
 	const parseResult = useMemo(() => {
 		if (!adapter) return null;
@@ -141,14 +209,39 @@ export default function DataEditorApp({
 	const canTree = adapter !== null && parseOk && document?.treeSupported !== false;
 	const dirty = source !== savedSource;
 	const canSave = parseOk || settings.allowSavingInvalidSource;
-	const prepareUnload = useCallback(async () => {
+	const prepareUnload = useCallback(async (): Promise<CloseResult> => {
 		await flush();
-		if (source === savedSource) return;
-		if (!canSave) {
-			throw new Error("Unsaved source is invalid and saving invalid source is disabled");
+		const current = sourceRef.current;
+		const saved = savedSourceRef.current;
+		if (current === saved) {
+			clearRecoveryCopy(filePath);
+			return { kind: "saved", revision: revisionRef.current };
 		}
-		await onSave(source);
-	}, [canSave, flush, onSave, savedSource, source]);
+		if (!canSave) {
+			const reason = "Unsaved source is invalid and saving invalid source is disabled";
+			const recoveryId = writeRecoveryCopy(filePath, current, reason);
+			return { kind: "recovered", recoveryId, reason };
+		}
+		try {
+			// Single persistence path: go through the coordinator-backed
+			// saveNow so close-time writes share ordering/ack semantics with
+			// autosaves instead of bypassing them.
+			await saveNow(current);
+		} catch (error) {
+			const reason = error instanceof Error ? error.message : String(error);
+			const recoveryId = writeRecoveryCopy(filePath, current, reason);
+			return { kind: "recovered", recoveryId, reason };
+		}
+		// saveNow's onSave only marks the exact snapshot clean; re-check in
+		// case the user typed during the flush.
+		if (sourceRef.current !== savedSourceRef.current) {
+			const reason = "Document changed during close; latest draft preserved as recovery copy";
+			const recoveryId = writeRecoveryCopy(filePath, sourceRef.current, reason);
+			return { kind: "recovered", recoveryId, reason };
+		}
+		clearRecoveryCopy(filePath);
+		return { kind: "saved", revision: revisionRef.current };
+	}, [canSave, filePath, flush, saveNow]);
 
 	useEffect(() => {
 		onPrepareUnload?.(prepareUnload);
@@ -166,15 +259,22 @@ export default function DataEditorApp({
 		setExpandedIds(defaultExpandedIds(document.value, format, settings.defaultExpandDepth));
 	}, [document, canTree, format, settings.defaultExpandDepth]);
 
-	const searchRows = useMemo<TreeNode[]>(() => {
-		if (!adapter || !document || !canTree || searchQuery.trim() === "") return [];
-		return adapter.buildTree(document, allExpandedIds(document.value, format));
+	const searchExpansion = useMemo(() => {
+		if (!adapter || !document || !canTree || searchQuery.trim() === "") return null;
+		return allExpandedIdsWithBudget(document.value, format);
 	}, [adapter, canTree, document, format, searchQuery]);
 
-	const search = useMemo<SearchResult>(
-		() => (searchRows.length > 0 ? findSearchMatches(searchRows, searchQuery) : EMPTY_SEARCH),
-		[searchRows, searchQuery],
-	);
+	const searchRows = useMemo<TreeNode[]>(() => {
+		if (!adapter || !document || !searchExpansion) return [];
+		return adapter.buildTree(document, searchExpansion.ids);
+	}, [adapter, document, searchExpansion]);
+
+	const search = useMemo<SearchResult>(() => {
+		if (searchRows.length === 0) return EMPTY_SEARCH;
+		const result = findSearchMatches(searchRows, searchQuery);
+		if (searchExpansion?.truncated) return { ...result, partial: true };
+		return result;
+	}, [searchRows, searchQuery, searchExpansion]);
 
 	useEffect(() => {
 		if (search.ancestors.size === 0) return;
@@ -227,7 +327,9 @@ export default function DataEditorApp({
 				adapter,
 				document,
 				operation: op,
-				serializeOptions,
+				// Tree edits preserve key order; alphabetical sorting applies
+				// only on explicit Format (see handleFormat).
+				serializeOptions: { ...serializeOptions, jsonSortKeysOnFormat: false },
 			});
 			if (!prepared.ok) {
 				setOperationDiagnostics(prepared.diagnostics);
@@ -253,8 +355,9 @@ export default function DataEditorApp({
 				setLastError(null);
 				return;
 			}
-			setUndoStack((prev) => [...prev, source]);
+			setUndoStack((prev) => pushBoundedUndo(prev, source));
 			setRedoStack([]);
+			revisionRef.current += 1;
 			setSource(prepared.text);
 			setOperationDiagnostics(prepared.diagnostics);
 			setLastError(null);
@@ -275,6 +378,15 @@ export default function DataEditorApp({
 
 	const handleSourceChange = useCallback(
 		(next: string) => {
+			// Keep one coherent linear history across tree + source edits so
+			// toolbar undo never silently drops an intervening source edit.
+			// Coalesce keystroke-level source changes: only push when the
+			// previous source is not already the undo top (avoids flooding).
+			setUndoStack((prev) => {
+				if (prev.length > 0 && prev[prev.length - 1] === sourceRef.current) return prev;
+				return pushBoundedUndo(prev, sourceRef.current);
+			});
+			revisionRef.current += 1;
 			setSource(next);
 			setRedoStack([]);
 			setOperationDiagnostics([]);
@@ -293,7 +405,8 @@ export default function DataEditorApp({
 		if (undoStack.length === 0) return;
 		const popped = undoStack[undoStack.length - 1] ?? "";
 		setUndoStack(undoStack.slice(0, -1));
-		setRedoStack((previous) => [...previous, source]);
+		setRedoStack((previous) => pushBoundedUndo(previous, source));
+		revisionRef.current += 1;
 		setSource(popped);
 		setOperationDiagnostics([]);
 		setLastError(null);
@@ -304,7 +417,8 @@ export default function DataEditorApp({
 		if (redoStack.length === 0) return;
 		const popped = redoStack[redoStack.length - 1] ?? "";
 		setRedoStack(redoStack.slice(0, -1));
-		setUndoStack((previous) => [...previous, source]);
+		setUndoStack((previous) => pushBoundedUndo(previous, source));
+		revisionRef.current += 1;
 		setSource(popped);
 		setOperationDiagnostics([]);
 		setLastError(null);
@@ -433,7 +547,9 @@ export default function DataEditorApp({
 	);
 
 	const handleCopyPath = useCallback((node: TreeNode) => {
-		void copyText(pathToJsonPointer(node.path) || "/");
+		// Copy the pointer exactly: root is "" (RFC 6901), distinct from "/"
+		// which addresses the empty-string member name.
+		void copyText(pathToJsonPointer(node.path));
 	}, []);
 
 	const handleConvertType = useCallback(
@@ -481,8 +597,9 @@ export default function DataEditorApp({
 			return;
 		}
 		if (prepared.text === source) return;
-		setUndoStack((prev) => [...prev, source]);
+		setUndoStack((prev) => pushBoundedUndo(prev, source));
 		setRedoStack([]);
+		revisionRef.current += 1;
 		setSource(prepared.text);
 		setOperationDiagnostics(prepared.diagnostics);
 		setLastError(null);
@@ -496,18 +613,39 @@ export default function DataEditorApp({
 
 	const [schemaValidator, setSchemaValidator] = useState<ValidateFunction | null>(null);
 	const [schemaError, setSchemaError] = useState<string | null>(null);
+	const [schemaPath, setSchemaPath] = useState<string | null>(null);
+	const [mappingDiagnostics, setMappingDiagnostics] = useState<NodeDiagnostic[]>([]);
+	// Bumped on window focus so an externally edited schema file is reloaded
+	// instead of validating indefinitely against a stale cached validator.
+	const [schemaReloadToken, setSchemaReloadToken] = useState(0);
+
+	useEffect(() => {
+		if (typeof window === "undefined") return;
+		const onFocus = () => setSchemaReloadToken((t) => t + 1);
+		window.addEventListener("focus", onFocus);
+		return () => window.removeEventListener("focus", onFocus);
+	}, []);
 
 	useEffect(() => {
 		if (!settings.schemaValidationEnabled || !loadVaultFile) {
 			setSchemaValidator(null);
 			setSchemaError(null);
+			setSchemaPath(null);
+			setMappingDiagnostics([]);
 			return;
 		}
-		const registry = buildSchemaRegistry(parseSchemaMappings(settings.schemaMappingsRaw));
+		const parsed = parseSchemaMappingsWithDiagnostics(settings.schemaMappingsRaw);
+		setMappingDiagnostics(
+			parsed.diagnostics.map((message) =>
+				createDiagnostic({ severity: "warning", source: "semantic", message }),
+			),
+		);
+		const registry = buildSchemaRegistry(parsed.mappings);
 		const path = registry.findSchemaPath(filePath);
+		setSchemaPath(path);
 		if (!path) {
 			setSchemaValidator(null);
-			setSchemaError(null);
+			setSchemaError(parsed.diagnostics.length > 0 ? parsed.diagnostics[0] ?? null : null);
 			return;
 		}
 		// Do not validate against the previous Mapping while the replacement
@@ -522,7 +660,9 @@ export default function DataEditorApp({
 				const v = compileSchema(path, text);
 				if (!v) {
 					setSchemaValidator(null);
-					setSchemaError(`Could not compile schema at ${path}`);
+					setSchemaError(
+						`Could not compile schema at ${path} (unsupported $async schema or invalid JSON)`,
+					);
 					return;
 				}
 				setSchemaValidator(() => v);
@@ -536,16 +676,22 @@ export default function DataEditorApp({
 		return () => {
 			cancelled = true;
 		};
-	}, [settings.schemaValidationEnabled, settings.schemaMappingsRaw, filePath, loadVaultFile]);
+	}, [settings.schemaValidationEnabled, settings.schemaMappingsRaw, filePath, loadVaultFile, schemaReloadToken]);
 
 	const schemaDiagnostics = useMemo<NodeDiagnostic[]>(() => {
 		if (!schemaValidator || !document || document.treeSupported === false) return [];
-		return validateAgainstSchema(schemaValidator, document.value, format);
-	}, [schemaValidator, document, format]);
+		const out = validateAgainstSchema(schemaValidator, document.value, format);
+		if (schemaPath) {
+			for (const d of out) {
+				if (!d.message.includes(schemaPath)) d.message = `${d.message} (schema: ${schemaPath})`;
+			}
+		}
+		return out;
+	}, [schemaValidator, document, format, schemaPath]);
 
 	const allDiagnostics = useMemo<NodeDiagnostic[]>(
-		() => [...(parseResult?.diagnostics ?? []), ...operationDiagnostics, ...schemaDiagnostics],
-		[parseResult, operationDiagnostics, schemaDiagnostics],
+		() => [...(parseResult?.diagnostics ?? []), ...operationDiagnostics, ...mappingDiagnostics, ...schemaDiagnostics],
+		[parseResult, operationDiagnostics, mappingDiagnostics, schemaDiagnostics],
 	);
 
 	const diagnosticsByPathId = useMemo(() => {
@@ -570,7 +716,8 @@ export default function DataEditorApp({
 		saveError !== null ||
 		schemaError !== null ||
 		allDiagnostics.some((diagnostic) => diagnostic.severity === "error");
-	const largeFile = source.length > settings.largeFileWarningBytes;
+	const largeFileBytes = byteLengthUtf8(source);
+	const largeFile = largeFileBytes > settings.largeFileWarningBytes;
 	const isEmptyDocument =
 		canTree &&
 		document !== null &&
@@ -615,8 +762,39 @@ export default function DataEditorApp({
 		setPendingRootType(null);
 	}, []);
 
+	const showTree = (mode === "tree" || mode === "split") && canTree;
+	const showSource = mode === "source" || mode === "split" || !canTree;
+
 	return (
 		<div className="data-editor-container">
+			{recoveryNotice && (
+				<div className="data-editor-recovery-banner" role="alert">
+					<span>
+						Recovered unsaved draft ({new Date(recoveryNotice.savedAt).toLocaleString()}): {recoveryNotice.reason}
+					</span>
+					<button
+						type="button"
+						onClick={() => {
+							setUndoStack((prev) => pushBoundedUndo(prev, source));
+							revisionRef.current += 1;
+							setSource(recoveryNotice.source);
+							scheduleIfSavable(recoveryNotice.source);
+							setRecoveryNotice(null);
+						}}
+					>
+						Restore draft
+					</button>
+					<button
+						type="button"
+						onClick={() => {
+							clearRecoveryCopy(filePath);
+							setRecoveryNotice(null);
+						}}
+					>
+						Discard
+					</button>
+				</div>
+			)}
 			<Toolbar
 				mode={mode}
 				canTree={canTree}
@@ -629,6 +807,7 @@ export default function DataEditorApp({
 				searchQuery={searchQuery}
 				searchCount={search.orderedIds.length}
 				searchIndex={searchIndex}
+				searchPartial={search.partial}
 				documentCount={documentCount}
 				activeDocIndex={activeDocIndex}
 					onActiveDocChange={(i) => {
@@ -654,22 +833,10 @@ export default function DataEditorApp({
 				canFormat={parseOk && document !== null && document.treeSupported !== false}
 			/>
 			<div className={`data-editor-body data-editor-body-${mode}`}>
-				{(mode === "tree" || mode === "split") && canTree && isEmptyDocument && pendingRootType === null && (
-					<div className="data-editor-tree-wrapper">
-						<EmptyDocumentPlaceholder formatLabel={formatLabel} onCreate={handleCreateRoot} />
-					</div>
-				)}
-				{(mode === "tree" || mode === "split") && canTree && isEmptyDocument && pendingRootType !== null && (
-					<div className="data-editor-tree-wrapper">
-						<PendingRootEditor
-							rootType={pendingRootType}
-							onMaterialize={handleMaterializeRoot}
-							onCancel={handleCancelPendingRoot}
-						/>
-					</div>
-				)}
-				{(mode === "tree" || mode === "split") && canTree && !isEmptyDocument && (
-					<div className="data-editor-tree-wrapper">
+				{/* Keep both panes mounted (hidden via CSS) so CodeMirror history
+				    survives mode switches instead of being destroyed on unmount. */}
+				<div className="data-editor-tree-wrapper" hidden={!(showTree && !isEmptyDocument)}>
+					{canTree && !isEmptyDocument && (
 						<TreePane
 							rows={rows}
 							selectedId={selectedId}
@@ -693,21 +860,33 @@ export default function DataEditorApp({
 							onConvertType={handleConvertType}
 							onKeyDown={handleTreeKeyDown}
 						/>
+					)}
+				</div>
+				{showTree && canTree && isEmptyDocument && pendingRootType === null && (
+					<div className="data-editor-tree-wrapper">
+						<EmptyDocumentPlaceholder formatLabel={formatLabel} onCreate={handleCreateRoot} />
 					</div>
 				)}
-				{(mode === "source" || mode === "split" || !canTree) && (
-					<div className="data-editor-source-wrapper">
-						<CodeMirrorSource
-							value={source}
-							format={format}
-							indentString={editorIndent}
-							lineWrapping={settings.sourceWrap}
-							diagnostics={parserDiagnostics}
-							onChange={handleSourceChange}
-							revealRequest={sourceRevealRequest}
+				{showTree && canTree && isEmptyDocument && pendingRootType !== null && (
+					<div className="data-editor-tree-wrapper">
+						<PendingRootEditor
+							rootType={pendingRootType}
+							onMaterialize={handleMaterializeRoot}
+							onCancel={handleCancelPendingRoot}
 						/>
 					</div>
 				)}
+				<div className="data-editor-source-wrapper" hidden={!showSource}>
+					<CodeMirrorSource
+						value={source}
+						format={format}
+						indentString={editorIndent}
+						lineWrapping={settings.sourceWrap}
+						diagnostics={parserDiagnostics}
+						onChange={handleSourceChange}
+						revealRequest={sourceRevealRequest}
+					/>
+				</div>
 			</div>
 				<DiagnosticsPanel
 				diagnostics={allDiagnostics}
@@ -739,7 +918,7 @@ export default function DataEditorApp({
 				<span role="status" aria-live="polite">
 					{lastError ?? saveError ?? schemaError ?? statusMessage}
 					{allDiagnostics.length > 0 && ` · ${allDiagnostics.length} diagnostic${allDiagnostics.length === 1 ? "" : "s"}`}
-					{largeFile && ` · large file (${Math.round(source.length / 1024)}KB)`}
+					{largeFile && ` · large file (${Math.round(largeFileBytes / 1024)}KB)`}
 				</span>
 				<span className="data-editor-status-meta">
 					{selectedId && <span>{selectedIdToLabel(selectedId, rows)}</span>}
@@ -755,6 +934,6 @@ function selectedIdToLabel(id: string, rows: TreeNode[]): string {
 	if (!row) return "";
 	const pointer = pathToJsonPointer(row.path);
 	const dot = pathToDotPath(row.path);
-	if (pointer === "" || pointer === "/") return dot;
+	if (pointer === "") return dot;
 	return pointer;
 }

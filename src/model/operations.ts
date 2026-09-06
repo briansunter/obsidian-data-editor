@@ -38,3 +38,57 @@ export function emptyValueForType(t: StructuredValueType): StructuredValue {
 			return [];
 	}
 }
+
+function classifyScalar(value: unknown): StructuredValueType {
+	if (value === null) return "null";
+	if (Array.isArray(value)) return "array";
+	if (typeof value === "object") return "object";
+	if (typeof value === "string") return "string";
+	if (typeof value === "number") return "number";
+	if (typeof value === "boolean") return "boolean";
+	return "null";
+}
+
+export interface PreservedConversion {
+	value: StructuredValue;
+	/** True when the conversion discarded scalar content or children. */
+	lossy: boolean;
+}
+
+/**
+ * Shared scalar conversion rules for JSON and YAML convert-node.
+ * Same-type conversion is an identity operation. Scalar-to-scalar
+ * conversions preserve content where a lossless mapping exists
+ * (42 <-> "42", true <-> "true", 1/0 <-> boolean); anything without a
+ * faithful mapping either throws (explicit refusal) or falls back to an
+ * empty value flagged as lossy so callers can warn.
+ */
+export function convertScalarPreserving(value: unknown, nextType: StructuredValueType): PreservedConversion {
+	const current = classifyScalar(value);
+	if (current === nextType) {
+		const v = value as StructuredValue;
+		if (v !== null && typeof v === "object") {
+			return { value: JSON.parse(JSON.stringify(v)) as StructuredValue, lossy: false };
+		}
+		return { value: v, lossy: false };
+	}
+	if (current === "number" && nextType === "string") return { value: String(value), lossy: false };
+	if (current === "boolean" && nextType === "string") return { value: String(value), lossy: false };
+	if (current === "boolean" && nextType === "number") return { value: (value as boolean) ? 1 : 0, lossy: false };
+	if (current === "number" && nextType === "boolean") return { value: (value as number) !== 0, lossy: false };
+	if (current === "string" && nextType === "number") {
+		const n = Number(value);
+		if (Number.isFinite(n)) return { value: n, lossy: false };
+		throw new Error(`Cannot convert ${JSON.stringify(value)} to a number without data loss`);
+	}
+	if (current === "string" && nextType === "boolean") {
+		const s = String(value).trim().toLowerCase();
+		if (s === "true") return { value: true, lossy: false };
+		if (s === "false") return { value: false, lossy: false };
+		throw new Error(`Cannot convert ${JSON.stringify(value)} to a boolean without data loss`);
+	}
+	if (current === "null" && (nextType === "string" || nextType === "number" || nextType === "boolean" || nextType === "null")) {
+		return { value: emptyValueForType(nextType), lossy: false };
+	}
+	return { value: emptyValueForType(nextType), lossy: true };
+}

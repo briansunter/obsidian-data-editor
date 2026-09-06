@@ -83,8 +83,8 @@ export class DataEditorSettingTab extends PluginSettingTab {
 			);
 
 		new Setting(containerEl)
-			.setName("Sort keys on save")
-			.setDesc("Sort object keys alphabetically when serializing JSON")
+			.setName("Sort keys when formatting")
+			.setDesc("Sort object keys alphabetically when formatting. Tree edits and source saves preserve key order")
 			.addToggle((toggle) =>
 				toggle.setValue(this.plugin.settings.jsonSortKeysOnFormat).onChange(async (value) => {
 					this.plugin.settings.jsonSortKeysOnFormat = value;

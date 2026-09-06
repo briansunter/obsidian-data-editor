@@ -555,10 +555,11 @@ describe("jsonAdapter convert-node", () => {
 		expect(r.document.value).toBe(10.5);
 	});
 
-	test("string → number (non-numeric falls back to 0)", () => {
+	test("string → number (non-numeric is refused, not reset)", () => {
 		const doc = parse('"hi"');
 		const r = jsonAdapter.applyOperation(doc, { type: "convert-node", path: root(), nextType: "number" });
-		expect(r.document.value).toBe(0);
+		expect(r.ok).toBe(false);
+		expect(r.document.value).toBe("hi");
 	});
 
 	test("string 'true' → boolean true", () => {

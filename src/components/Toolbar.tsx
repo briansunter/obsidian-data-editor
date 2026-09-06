@@ -14,6 +14,7 @@ interface ToolbarProps {
 	searchQuery: string;
 	searchCount: number;
 	searchIndex: number;
+	searchPartial?: boolean;
 	documentCount: number;
 	activeDocIndex: number;
 	onActiveDocChange: (index: number) => void;
@@ -92,6 +93,7 @@ export default function Toolbar(props: ToolbarProps) {
 		searchQuery,
 		searchCount,
 		searchIndex,
+		searchPartial,
 		documentCount,
 		activeDocIndex,
 		onActiveDocChange,
@@ -194,8 +196,13 @@ export default function Toolbar(props: ToolbarProps) {
 					/>
 				</div>
 				{searchQuery !== "" && (
-					<span className="data-editor-search-count" aria-live="polite" aria-atomic="true">
-						{searchCount === 0 ? "0" : `${searchIndex + 1} of ${searchCount}`}
+					<span
+						className="data-editor-search-count"
+						aria-live="polite"
+						aria-atomic="true"
+						title={searchPartial ? "Search stopped at the expansion budget; results may be partial" : undefined}
+					>
+						{searchCount === 0 ? "0" : `${searchIndex + 1} of ${searchCount}${searchPartial ? "+" : ""}`}
 					</span>
 				)}
 				<div className="data-editor-search-nav">

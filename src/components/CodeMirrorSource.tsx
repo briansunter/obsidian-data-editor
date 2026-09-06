@@ -91,9 +91,11 @@ export function locationToOffset(
 	}
 	if (loc.line !== undefined) {
 		const ln = Math.max(1, Math.min(doc.lines, loc.line));
-		const lineStart = doc.line(ln).from;
-		const col = Math.max(0, (loc.column ?? 1) - 1);
-		return Math.max(0, Math.min(doc.length, lineStart + col));
+		const line = doc.line(ln);
+		// Clamp against this line's end so an oversized column cannot spill
+		// into a subsequent line.
+		const col = Math.max(0, Math.min(line.length, (loc.column ?? 1) - 1));
+		return line.from + col;
 	}
 	return undefined;
 }

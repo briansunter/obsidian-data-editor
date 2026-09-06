@@ -247,6 +247,14 @@ Data Editor plugin styles
 	display: flex;
 }
 
+/* Both panes stay mounted (so the source editor keeps its undo history
+   across mode switches) and are hidden via the `hidden` attribute.
+   Author `display` rules beat the UA `[hidden]` rule, so restate it. */
+.data-editor-tree-wrapper[hidden],
+.data-editor-source-wrapper[hidden] {
+	display: none;
+}
+
 .data-editor-codemirror {
 	flex: 1;
 	min-height: 0;

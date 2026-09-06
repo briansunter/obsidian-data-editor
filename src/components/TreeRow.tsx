@@ -21,6 +21,7 @@ export interface TreeRowAction {
 
 interface TreeRowProps {
 	domId: string;
+	menuIdPrefix: string;
 	node: TreeNode;
 	getCurrentValue: () => unknown;
 	selected: boolean;
@@ -126,6 +127,7 @@ function IconSpan({ icon, className, title, label }: IconSpanProps) {
 export default function TreeRow(props: TreeRowProps) {
 	const {
 		domId,
+		menuIdPrefix,
 		node,
 		getCurrentValue,
 		selected,
@@ -173,7 +175,7 @@ export default function TreeRow(props: TreeRowProps) {
 	const diagnosticLabel = diagnostics
 		.map((diagnostic) => `${diagnostic.severity}: ${diagnostic.message}`)
 		.join(". ");
-	const convertMenuId = `data-editor-convert-menu-${node.id}`;
+	const convertMenuId = `data-editor-convert-menu-${menuIdPrefix}-${node.id}`;
 	const className = [
 		"data-editor-row",
 		selected && "data-editor-row-selected",
@@ -225,14 +227,15 @@ export default function TreeRow(props: TreeRowProps) {
 						onChange={(e) => setKeyDraft(e.target.value)}
 						onBlur={() => {
 							setEditingKey(false);
-							if (keyDraft && keyDraft !== node.key) onCommitKey(keyDraft);
+							if (keyDraft !== node.key) onCommitKey(keyDraft);
 						}}
 						onKeyDown={(e) => {
 							e.stopPropagation();
+							if ((e.nativeEvent as unknown as { isComposing?: boolean }).isComposing) return;
 							if (e.key === "Enter") {
 								e.preventDefault();
 								setEditingKey(false);
-								if (keyDraft && keyDraft !== node.key) onCommitKey(keyDraft);
+								if (keyDraft !== node.key) onCommitKey(keyDraft);
 							}
 							if (e.key === "Escape") {
 								setEditingKey(false);

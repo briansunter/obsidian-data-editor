@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type Ref } from "react";
 import type { ValueType } from "../model/tree";
 
 interface ScalarEditorProps {
@@ -9,28 +9,31 @@ interface ScalarEditorProps {
 }
 
 export default function ScalarEditor({ valueType, value, onCommit, onCancel }: ScalarEditorProps) {
-	const inputRef = useRef<HTMLInputElement>(null);
+	const inputRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
 	const [draft, setDraft] = useState(() => formatInitial(value, valueType));
+	const [error, setError] = useState<string | null>(null);
+	const composingRef = useRef(false);
 
 	useEffect(() => {
 		const el = inputRef.current;
 		if (!el) return;
 		el.focus();
-		el.select();
+		if (el instanceof HTMLInputElement) el.select();
 	}, []);
 
 	function commit() {
 		if (valueType === "number") {
 			const trimmed = draft.trim();
 			if (trimmed.length === 0) {
-				onCancel();
+				setError("Enter a number");
 				return;
 			}
 			const n = Number(trimmed);
 			if (!Number.isFinite(n)) {
-				onCancel();
+				setError(`"${trimmed}" is not a finite number`);
 				return;
 			}
+			setError(null);
 			onCommit(n);
 			return;
 		}
@@ -38,15 +41,44 @@ export default function ScalarEditor({ valueType, value, onCommit, onCancel }: S
 			const s = draft.trim().toLowerCase();
 			if (s === "true") onCommit(true);
 			else if (s === "false") onCommit(false);
-			else onCancel();
+			else setError(`"${draft}" is not "true" or "false"`);
 			return;
 		}
 		if (valueType === "null") {
 			onCommit(inferScalarFromInput(draft));
 			return;
 		}
+		setError(null);
 		onCommit(draft);
 	}
+
+	function handleKeyDown(e: KeyboardEvent) {
+		e.stopPropagation();
+		// Do not hijack Enter while an IME is composing (e.g. CJK input):
+		// that Enter finalizes composition, it must not commit the field.
+		if (composingRef.current && e.key === "Enter") return;
+		if ((e.nativeEvent as unknown as { isComposing?: boolean }).isComposing) return;
+		if (e.key === "Enter" && !(e.target instanceof HTMLTextAreaElement && !e.metaKey && !e.ctrlKey)) {
+			e.preventDefault();
+			commit();
+		} else if (e.key === "Enter" && e.target instanceof HTMLTextAreaElement && (e.metaKey || e.ctrlKey)) {
+			e.preventDefault();
+			commit();
+		}
+		if (e.key === "Escape") {
+			e.preventDefault();
+			onCancel();
+		}
+	}
+
+	const compositionProps = {
+		onCompositionStart: () => {
+			composingRef.current = true;
+		},
+		onCompositionEnd: () => {
+			composingRef.current = false;
+		},
+	};
 
 	if (valueType === "boolean") {
 		return (
@@ -59,6 +91,7 @@ export default function ScalarEditor({ valueType, value, onCommit, onCancel }: S
 				onBlur={commit}
 				onKeyDown={(e) => {
 					e.stopPropagation();
+					if (composingRef.current) return;
 					if (e.key === "Enter") commit();
 					if (e.key === "Escape") onCancel();
 				}}
@@ -75,29 +108,66 @@ export default function ScalarEditor({ valueType, value, onCommit, onCancel }: S
 			? "Type a value (string, number, true, false, null)"
 			: undefined;
 
+	// Multiline strings must not go through <input type="text">: text inputs
+	// strip newline characters per the HTML standard, so editing a multiline
+	// value through one can silently delete line breaks. Use a textarea that
+	// preserves semantic newline content.
+	const multiline =
+		valueType === "string" && (draft.includes("\n") || (typeof value === "string" && value.includes("\n")));
+
+	if (multiline) {
+		return (
+			<span className="data-editor-scalar-multiline">
+				<textarea
+					ref={inputRef as Ref<HTMLTextAreaElement>}
+					className="data-editor-scalar-input data-editor-scalar-textarea"
+					aria-label="Edit string value"
+					aria-multiline="true"
+					rows={Math.min(10, Math.max(3, draft.split("\n").length + 1))}
+					value={draft}
+					onClick={(e) => e.stopPropagation()}
+					onChange={(e) => {
+						setDraft(e.target.value);
+						setError(null);
+					}}
+					onBlur={commit}
+					onKeyDown={handleKeyDown}
+					{...compositionProps}
+				/>
+				{error && (
+					<span className="data-editor-scalar-error" role="alert">
+						{error}
+					</span>
+				)}
+			</span>
+		);
+	}
+
 	return (
-		<input
-			ref={inputRef}
-			className="data-editor-scalar-input"
-			type="text"
-			aria-label={`Edit ${valueType} value`}
-			placeholder={placeholder}
-		value={draft}
-		onClick={(e) => e.stopPropagation()}
-		onChange={(e) => setDraft(e.target.value)}
-			onBlur={commit}
-		onKeyDown={(e) => {
-			e.stopPropagation();
-			if (e.key === "Enter") {
-					e.preventDefault();
-					commit();
-				}
-				if (e.key === "Escape") {
-					e.preventDefault();
-					onCancel();
-				}
-			}}
-		/>
+		<span className="data-editor-scalar-singleline">
+			<input
+				ref={inputRef as Ref<HTMLInputElement>}
+				className="data-editor-scalar-input"
+				type="text"
+				aria-label={`Edit ${valueType} value`}
+				aria-invalid={error ? true : undefined}
+				placeholder={placeholder}
+				value={draft}
+				onClick={(e) => e.stopPropagation()}
+				onChange={(e) => {
+					setDraft(e.target.value);
+					setError(null);
+				}}
+				onBlur={commit}
+				onKeyDown={handleKeyDown}
+				{...compositionProps}
+			/>
+			{error && (
+				<span className="data-editor-scalar-error" role="alert">
+					{error}
+				</span>
+			)}
+		</span>
 	);
 }
 

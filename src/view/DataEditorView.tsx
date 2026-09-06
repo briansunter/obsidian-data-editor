@@ -5,6 +5,7 @@ import type DataEditorPlugin from "../main";
 import type { DataEditorSettings } from "../settings";
 import { VIEW_TYPE_DATA_EDITOR, detectFormat, type DataFormat } from "./viewTypes";
 import { resolveFileSave } from "./fileConflict";
+import type { CloseResult, PrepareUnloadFn } from "../app/closeOutcome";
 
 export { VIEW_TYPE_DATA_EDITOR } from "./viewTypes";
 
@@ -20,7 +21,7 @@ export class DataEditorView extends FileView {
 	private plugin: DataEditorPlugin;
 	private loadedDataFile: LoadedDataFile | null = null;
 	private loadGeneration = 0;
-	private prepareUnload: (() => Promise<void>) | null = null;
+	private prepareUnload: PrepareUnloadFn | null = null;
 
 	constructor(leaf: WorkspaceLeaf, plugin: DataEditorPlugin) {
 		super(leaf);
@@ -70,8 +71,11 @@ export class DataEditorView extends FileView {
 	}
 
 	async onUnloadFile(_file: TFile): Promise<void> {
-		this.loadGeneration += 1;
+		const generation = ++this.loadGeneration;
 		await this.prepareCurrentSessionForUnload();
+		// A new file may have started loading while the flush was in flight;
+		// never destroy the incoming session's state.
+		if (generation !== this.loadGeneration) return;
 		this.loadedDataFile = null;
 		this.unmountRoot();
 	}
@@ -108,18 +112,25 @@ export class DataEditorView extends FileView {
 		session.baseline = content;
 	}
 
-	private setPrepareUnload = (prepare: (() => Promise<void>) | null): void => {
+	private setPrepareUnload = (prepare: PrepareUnloadFn | null): void => {
 		this.prepareUnload = prepare;
 	};
 
-	private async prepareCurrentSessionForUnload(): Promise<void> {
+	private async prepareCurrentSessionForUnload(): Promise<CloseResult | null> {
 		const prepare = this.prepareUnload;
-		if (!prepare) return;
+		if (!prepare) return null;
 		try {
-			await prepare();
+			const result = await prepare();
+			if (result.kind === "recovered" || result.kind === "blocked") {
+				new Notice(
+					`Data Editor preserved your unsaved draft as a recovery copy: ${result.reason}`,
+				);
+			}
+			return result;
 		} catch (error) {
 			const detail = error instanceof Error ? error.message : String(error);
 			new Notice(`Data Editor could not save before closing: ${detail}`);
+			return { kind: "blocked", reason: detail };
 		}
 	}
 

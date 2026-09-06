@@ -25,7 +25,7 @@ import type {
 	SerializeResult,
 } from "./DataDocumentAdapter";
 import type { TreeNode, NodeMetadata, ValueType, DataNodeKind } from "../model/tree";
-import { classifyValue, valuePreview as scalarPreview } from "../model/tree";
+import { classifyValue, searchTextFor, valuePreview as scalarPreview } from "../model/tree";
 import {
 	pathAppend,
 	pathEquals,
@@ -35,7 +35,7 @@ import {
 	pathToCanonicalId,
 	type DataPath,
 } from "../model/path";
-import { emptyValueForType, type DataOperation } from "../model/operations";
+import { convertScalarPreserving, type DataOperation } from "../model/operations";
 import {
 	createDiagnostic,
 	type NodeDiagnostic,
@@ -134,6 +134,72 @@ function yamlNumberSupportsTree(node: Scalar): boolean {
 	return !Number.isInteger(value) || Number.isSafeInteger(value);
 }
 
+/** Specific human-readable reason a YAML node cannot be tree-edited. */
+function describeUnsupportedYaml(
+	node: Node | null | undefined,
+	anchors: Set<string> = new Set(),
+): string | null {
+	if ((isScalar(node) || isMap(node) || isSeq(node)) && node.anchor) {
+		if (anchors.has(node.anchor)) return `duplicate anchor "&${node.anchor}" requires source mode`;
+		anchors.add(node.anchor);
+	}
+	if (isMap(node)) {
+		if (node.tag && node.tag !== "!!map" && node.tag !== "tag:yaml.org,2002:map") {
+			return `map tag "${node.tag}" requires source mode`;
+		}
+		const keys = new Set<string>();
+		for (const pair of node.items) {
+			const keyReason = describeUnsupportedYaml(pair.key as Node | null | undefined, anchors);
+			if (keyReason) return keyReason;
+			if (!isScalar(pair.key) || typeof pair.key.value !== "string") {
+				return "non-string mapping keys require source mode";
+			}
+			if (pair.key.value === "<<") return 'reserved merge key "<<" requires source mode';
+			if (keys.has(pair.key.value)) {
+				return `duplicate mapping key ${JSON.stringify(pair.key.value)} requires source mode`;
+			}
+			keys.add(pair.key.value);
+			const valueReason = describeUnsupportedYaml(pair.value as Node | null | undefined, anchors);
+			if (valueReason) return valueReason;
+		}
+		return null;
+	}
+	if (isSeq(node)) {
+		if (node.tag && node.tag !== "!!seq" && node.tag !== "tag:yaml.org,2002:seq") {
+			return `sequence tag "${node.tag}" requires source mode`;
+		}
+		for (const item of node.items) {
+			const reason = describeUnsupportedYaml(item as Node | null | undefined, anchors);
+			if (reason) return reason;
+		}
+		return null;
+	}
+	if (isScalar(node)) {
+		if (node.tag === "!!timestamp" || node.tag === "tag:yaml.org,2002:timestamp") {
+			return "timestamp values require source mode";
+		}
+		if (node.value instanceof Date) return "timestamp values require source mode";
+		if (typeof node.value === "number" && !yamlNumberSupportsTree(node)) {
+			return `precision-unsafe number ${JSON.stringify(node.source ?? node.value)} requires source mode`;
+		}
+		if (node.value === null || typeof node.value === "string" || typeof node.value === "boolean") {
+			if (
+				node.tag &&
+				!["!!str", "!!int", "!!float", "!!bool", "!!null", "tag:yaml.org,2002:str",
+					"tag:yaml.org,2002:int", "tag:yaml.org,2002:float",
+					"tag:yaml.org,2002:bool", "tag:yaml.org,2002:null"].includes(node.tag)
+			) {
+				return `scalar tag "${node.tag}" requires source mode`;
+			}
+			return null;
+		}
+		if (typeof node.value === "number") return null;
+		return `unsupported scalar of type ${typeof node.value} requires source mode`;
+	}
+	if (node === null || node === undefined || isAlias(node)) return null;
+	return "unsupported YAML node requires source mode";
+}
+
 function dataPathSegments(path: DataPath): (string | number)[] {
 	const out: (string | number)[] = [];
 	for (const seg of path.segments) {
@@ -213,10 +279,11 @@ export const yamlAdapter: DataDocumentAdapter = {
 			}
 			documents.forEach((doc, index) => {
 				if (yamlNodeSupportsTree(doc.contents)) return;
+				const reason = describeUnsupportedYaml(doc.contents) ?? "unsupported YAML construct";
 				diagnostics.push(createDiagnostic({
 					severity: "warning",
 					source: "parser",
-					message: `${documents.length > 1 ? `[doc ${index + 1}] ` : ""}Tree editing requires unique string mapping keys. Use source mode for this document.`,
+					message: `${documents.length > 1 ? `[doc ${index + 1}] ` : ""}Tree editing disabled (${reason}). Use source mode for this document.`,
 				}));
 			});
 			const hasNoDocuments = documents.length === 0;
@@ -401,6 +468,17 @@ function previewYamlNode(node: Node | null | undefined): string {
 	return "?";
 }
 
+function searchTextYamlNode(node: Node | null | undefined): string {
+	if (!node) return "null";
+	if (isMap(node) || isSeq(node)) return "";
+	if (isScalar(node)) {
+		const vt = classifyValue(node.value);
+		return searchTextFor(node.value, vt === "object" || vt === "array" ? "string" : vt);
+	}
+	if (isAlias(node)) return `*${node.source}`;
+	return "";
+}
+
 function childCountOfYamlNode(node: Node | null | undefined): number {
 	if (!node) return 0;
 	if (isMap(node)) return node.items.length;
@@ -433,6 +511,7 @@ function walkNode(
 		index,
 		valueType,
 		valuePreview: previewYamlNode(node),
+		searchText: searchTextYamlNode(node),
 		childCount: cc,
 		expandable,
 		metadata: nodeMetadata(node, pair),
@@ -596,7 +675,7 @@ function applyYamlOperation(doc: Document, op: DataOperation, diagnostics: NodeD
 				return null;
 			}
 			if (isMap(parent)) {
-				if (!op.key) throw new Error("Object insert requires a key");
+				if (op.key === undefined) throw new Error("Object insert requires a key");
 				assertSafeYamlTreeKey(op.key);
 				if (parent.items.some((p) => stringifyPairKey(p) === op.key)) {
 					throw new Error(`Key "${op.key}" already exists`);
@@ -705,42 +784,75 @@ function applyYamlOperation(doc: Document, op: DataOperation, diagnostics: NodeD
 		case "convert-node": {
 			const segs = dataPathSegments(op.path);
 			assertValidYamlPath(doc, segs);
-			const replacement = emptyValueForType(op.nextType);
+			const node = (segs.length === 0 ? doc.contents : (doc.getIn(segs, true) as Node | null));
+			if (isAlias(node)) throw new Error("Cannot convert a YAML alias; resolve it in source mode");
+			// Determine the current semantic type for the identity guard.
+			let currentType: "string" | "number" | "boolean" | "null" | "object" | "array";
+			let currentValue: unknown = null;
+			let containerSize = 0;
+			if (!node) {
+				currentType = "null";
+			} else if (isScalar(node)) {
+				currentValue = node.value;
+				const vt = classifyValue(node.value);
+				currentType = vt === "object" || vt === "array" ? "string" : vt;
+			} else if (isMap(node)) {
+				currentType = "object";
+				containerSize = node.items.length;
+				currentValue = {};
+			} else if (isSeq(node)) {
+				currentType = "array";
+				containerSize = node.items.length;
+				currentValue = [];
+			} else {
+				currentType = "null";
+			}
+			// Convert-to-current-type is an identity operation (no reset).
+			if (currentType === op.nextType) return null;
+			// Shared preserving rules: 42 <-> "42", "42" -> 42, true <-> "true".
+			// Non-numeric strings to number/boolean throw (explicit refusal).
+			const converted = convertScalarPreserving(currentValue, op.nextType);
+			const isContainer = currentType === "object" || currentType === "array";
+			// Empty containers carry no content: converting {} -> 0 is not lossy.
+			const lossReason = isContainer
+				? containerSize > 0
+					? "Type conversion discarded child values"
+					: null
+				: converted.lossy
+					? "Type conversion discarded scalar content"
+					: null;
+			const applyScalarInPlace = (target: Scalar): LossyInfo | null => {
+				if (hasIncompatibleScalarTag(target, converted.value)) {
+					refuseAliasedAnchorRemoval(doc, target, diagnostics);
+					if (segs.length === 0) doc.contents = doc.createNode(converted.value) as ParsedNode;
+					else doc.setIn(segs, doc.createNode(converted.value));
+					return { level: "warn", reason: "Type conversion dropped an incompatible YAML tag" };
+				}
+				setYamlScalarValue(target, converted.value);
+				return lossReason ? { level: "warn", reason: lossReason } : null;
+			};
 			if (segs.length === 0) {
 				if (
 					isScalar(doc.contents) &&
 					(op.nextType === "string" || op.nextType === "number" || op.nextType === "boolean" || op.nextType === "null")
 				) {
-					if (hasIncompatibleScalarTag(doc.contents, replacement)) {
-						refuseAliasedAnchorRemoval(doc, doc.contents, diagnostics);
-						doc.contents = doc.createNode(replacement) as ParsedNode;
-						return { level: "warn", reason: "Type conversion dropped an incompatible YAML tag" };
-					}
-					setYamlScalarValue(doc.contents, replacement);
-					return null;
+					return applyScalarInPlace(doc.contents);
 				}
 				const wasEmpty = doc.contents === null;
 				refuseAliasedAnchorRemoval(doc, doc.contents, diagnostics);
-				doc.contents = doc.createNode(replacement) as ParsedNode;
+				doc.contents = doc.createNode(converted.value) as ParsedNode;
 				if (wasEmpty) return null;
-				return { level: "warn", reason: "Type conversion replaced the root" };
+				return { level: "warn", reason: lossReason ?? "Type conversion replaced the root" };
 			}
-			const node = doc.getIn(segs, true) as Node | null;
 			if (
 				isScalar(node) &&
 				(op.nextType === "string" || op.nextType === "number" || op.nextType === "boolean" || op.nextType === "null")
 			) {
-				if (hasIncompatibleScalarTag(node, replacement)) {
-					refuseAliasedAnchorRemoval(doc, node, diagnostics);
-					doc.setIn(segs, doc.createNode(replacement));
-					return { level: "warn", reason: "Type conversion dropped an incompatible YAML tag" };
-				}
-				setYamlScalarValue(node, replacement);
-				return null;
+				return applyScalarInPlace(node);
 			}
 			refuseAliasedAnchorRemoval(doc, node, diagnostics);
-			doc.setIn(segs, doc.createNode(replacement));
-			return { level: "warn", reason: "Type conversion replaced the node" };
+			doc.setIn(segs, doc.createNode(converted.value));
+			return { level: "warn", reason: lossReason ?? "Type conversion replaced the node" };
 		}
 	}
 }

@@ -30,7 +30,19 @@ export function compileSchema(schemaPath: string, schemaText: string): ValidateF
 	try {
 		const existing = validatorCache.get(schemaPath);
 		const schema = JSON.parse(schemaText) as Record<string, unknown>;
-		if (existing?.schemaText === schemaText) return existing.validator;
+		if (existing?.schemaText === schemaText) {
+			if ((existing.validator as unknown as { $async?: boolean }).$async === true) return null;
+			return existing.validator;
+		}
+
+		// Async ($async) schemas require promise-based validation with
+		// revision-tagged stale-result rejection; this editor validates
+		// synchronously, so refuse them with a clear diagnostic instead of
+		// silently mishandling rejections.
+		if (schema.$async === true) {
+			console.warn("Data Editor: async ($async) schemas are not supported");
+			return null;
+		}
 
 		const instance = getAjv();
 		if (existing?.schemaId && instance.getSchema(existing.schemaId) === existing.validator) {
@@ -38,6 +50,10 @@ export function compileSchema(schemaPath: string, schemaText: string): ValidateF
 		}
 
 		const validator = instance.compile(schema);
+		if ((validator as unknown as { $async?: boolean }).$async === true) {
+			console.warn("Data Editor: async ($async) schemas are not supported");
+			return null;
+		}
 		validatorCache.set(schemaPath, {
 			schemaText,
 			schemaId: typeof schema.$id === "string" ? schema.$id : undefined,
@@ -55,14 +71,23 @@ export function validateAgainstSchema(
 	data: unknown,
 	format: DataFormat,
 ): NodeDiagnostic[] {
+	let result: unknown;
 	try {
-		validator(data);
+		result = validator(data);
 	} catch (error) {
 		const detail = error instanceof Error ? error.message : String(error);
 		return [createDiagnostic({
 			severity: "error",
 			source: "schema",
 			message: `Schema validation failed: ${detail}`,
+			path: { format, segments: [] },
+		})];
+	}
+	if (result !== null && typeof result === "object" && typeof (result as Promise<unknown>).then === "function") {
+		return [createDiagnostic({
+			severity: "error",
+			source: "schema",
+			message: "Async ($async) schemas are not supported by this editor",
 			path: { format, segments: [] },
 		})];
 	}

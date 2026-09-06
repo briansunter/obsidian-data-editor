@@ -30,20 +30,42 @@ function normalizeSchemaPath(rawPath: string): string | null {
 	return normalized || null;
 }
 
-export function parseSchemaMappings(raw: string): SchemaMapping[] {
+export interface SchemaMappingParseResult {
+	mappings: SchemaMapping[];
+	/** Human-readable diagnostics for lines that were skipped. */
+	diagnostics: string[];
+}
+
+export function parseSchemaMappingsWithDiagnostics(raw: string): SchemaMappingParseResult {
 	const mappings: SchemaMapping[] = [];
-	if (!raw) return mappings;
-	for (const line of raw.split(/\r?\n/)) {
+	const diagnostics: string[] = [];
+	if (!raw) return { mappings, diagnostics };
+	raw.split(/\r?\n/).forEach((line, index) => {
 		const trimmed = line.trim();
-		if (trimmed === "" || trimmed.startsWith("#")) continue;
+		if (trimmed === "" || trimmed.startsWith("#")) return;
 		const match = /^(.+?)\s*=>\s*(.+)$/.exec(trimmed);
-		if (!match) continue;
+		if (!match) {
+			diagnostics.push(`Line ${index + 1}: expected "pattern => path/to/schema.json"`);
+			return;
+		}
 		const pattern = match[1]?.trim();
-		const schemaPath = match[2] ? normalizeSchemaPath(match[2].trim()) : null;
-		if (!pattern || !schemaPath) continue;
+		const rawPath = match[2]?.trim() ?? "";
+		const schemaPath = normalizeSchemaPath(rawPath);
+		if (!pattern || !schemaPath) {
+			diagnostics.push(
+				!pattern
+					? `Line ${index + 1}: empty file pattern`
+					: `Line ${index + 1}: rejected unsafe schema path "${rawPath}" (must be vault-relative, no "..", "/", "\\", or URL schemes)`,
+			);
+			return;
+		}
 		mappings.push({ pattern, schemaPath });
-	}
-	return mappings;
+	});
+	return { mappings, diagnostics };
+}
+
+export function parseSchemaMappings(raw: string): SchemaMapping[] {
+	return parseSchemaMappingsWithDiagnostics(raw).mappings;
 }
 
 export interface SchemaRegistry {

@@ -16,10 +16,9 @@ import {
 	type DataPathSegment,
 } from "../model/path";
 import {
-	emptyValueForType,
+	convertScalarPreserving,
 	type DataOperation,
 	type StructuredValue,
-	type StructuredValueType,
 } from "../model/operations";
 import {
 	createDiagnostic,
@@ -86,6 +85,191 @@ function hasNonFiniteNumber(value: unknown, seen = new Set<object>()): boolean {
 
 function assertFiniteJsonNumbers(value: unknown, label: string): void {
 	if (hasNonFiniteNumber(value)) throw new Error(`${label} cannot contain non-finite numbers`);
+}
+
+interface JsonStructuralIssue {
+	unsafeNumbers: string[];
+	duplicateKeys: string[];
+}
+
+/** Significant-digit / underflow check on a raw JSON number lexeme. */
+function isLossyNumberToken(token: string): boolean {
+	const n = Number(token);
+	if (!Number.isFinite(n)) return true;
+	const m = /^[+-]?((?:0|[1-9]\d*)(?:\.\d+)?)(?:[eE][+-]?\d+)?$/.exec(token);
+	if (!m) return true;
+	const mantissa = m[1] ?? "";
+	const significant = mantissa.replace(".", "").replace(/^0+/, "").replace(/0+$/, "");
+	// More than 15 significant digits cannot round-trip through binary64.
+	const sigCount = mantissa.replace(".", "").replace(/^0+/, "").length;
+	if (sigCount > 15) return true;
+	if (significant.length === 0) return false;
+	// Underflow: nonzero literal parsed to zero.
+	if (n === 0 && /[1-9]/.test(mantissa)) return true;
+	// Integer outside the safe range loses precision before the tree is built.
+	if (/^[+-]?(?:0|[1-9]\d*)$/.test(token)) {
+		if (!Number.isSafeInteger(n)) return true;
+		try {
+			const bi = BigInt(token);
+			if (BigInt(n) !== bi) return true;
+		} catch {
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * Minimal JSON scanner that records raw number lexemes and duplicate object
+ * members (after escape decoding) without relying on the already-rounded
+ * output of JSON.parse. Returns null when the source is not valid JSON.
+ */
+function scanJsonStructuralIssues(source: string): JsonStructuralIssue | null {
+	const unsafeNumbers: string[] = [];
+	const duplicateKeys: string[] = [];
+	let pos = 0;
+	const len = source.length;
+
+	function skipWs(): void {
+		while (pos < len) {
+			const c = source.charCodeAt(pos);
+			if (c === 32 || c === 9 || c === 10 || c === 13) pos += 1;
+			else break;
+		}
+	}
+
+	function parseStringRaw(): string | null {
+		if (source[pos] !== '"') return null;
+		let i = pos + 1;
+		while (i < len) {
+			const ch = source[i];
+			if (ch === "\\") {
+				i += 2;
+				continue;
+			}
+			if (ch === '"') {
+				const raw = source.slice(pos, i + 1);
+				pos = i + 1;
+				return raw;
+			}
+			if (ch === "\n" || ch === "\r") return null;
+			i += 1;
+		}
+		return null;
+	}
+
+	function parseNumberToken(): string | null {
+		const rest = source.slice(pos);
+		const m = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(rest);
+		if (!m) return null;
+		pos += m[0].length;
+		return m[0];
+	}
+
+	function parseValue(): boolean {
+		skipWs();
+		if (pos >= len) return false;
+		const ch = source[pos];
+		if (ch === '"') {
+			return parseStringRaw() !== null;
+		}
+		if (ch === "{" || ch === "[") {
+			return ch === "{" ? parseObject() : parseArray();
+		}
+		if (ch === "t") {
+			if (source.startsWith("true", pos)) {
+				pos += 4;
+				return true;
+			}
+			return false;
+		}
+		if (ch === "f") {
+			if (source.startsWith("false", pos)) {
+				pos += 5;
+				return true;
+			}
+			return false;
+		}
+		if (ch === "n") {
+			if (source.startsWith("null", pos)) {
+				pos += 4;
+				return true;
+			}
+			return false;
+		}
+		const token = parseNumberToken();
+		if (token !== null) {
+			if (isLossyNumberToken(token) && !unsafeNumbers.includes(token)) unsafeNumbers.push(token);
+			return true;
+		}
+		return false;
+	}
+
+	function parseObject(): boolean {
+		// Assumes current char is '{'.
+		pos += 1;
+		const seen = new Set<string>();
+		skipWs();
+		if (source[pos] === "}") {
+			pos += 1;
+			return true;
+		}
+		while (true) {
+			skipWs();
+			const raw = parseStringRaw();
+			if (raw === null) return false;
+			let key: string;
+			try {
+				key = JSON.parse(raw) as string;
+			} catch {
+				return false;
+			}
+			if (seen.has(key) && !duplicateKeys.includes(key)) duplicateKeys.push(key);
+			seen.add(key);
+			skipWs();
+			if (source[pos] !== ":") return false;
+			pos += 1;
+			if (!parseValue()) return false;
+			skipWs();
+			if (source[pos] === ",") {
+				pos += 1;
+				continue;
+			}
+			if (source[pos] === "}") {
+				pos += 1;
+				return true;
+			}
+			return false;
+		}
+	}
+
+	function parseArray(): boolean {
+		pos += 1;
+		skipWs();
+		if (source[pos] === "]") {
+			pos += 1;
+			return true;
+		}
+		while (true) {
+			if (!parseValue()) return false;
+			skipWs();
+			if (source[pos] === ",") {
+				pos += 1;
+				continue;
+			}
+			if (source[pos] === "]") {
+				pos += 1;
+				return true;
+			}
+			return false;
+		}
+	}
+
+	skipWs();
+	if (!parseValue()) return null;
+	skipWs();
+	if (pos !== len) return null;
+	return { unsafeNumbers, duplicateKeys };
 }
 
 function setOwnJsonProperty(object: Record<string, unknown>, key: string, value: unknown): void {
@@ -216,6 +400,9 @@ export const jsonAdapter: DataDocumentAdapter = {
 
 	parse(source: string): ParseResult {
 		const trimmed = source.trim();
+		// Explicit policy: blank source is the valid empty-editor state (null),
+		// not a syntax error. It is saveable even when "allow invalid source"
+		// is off; UI emptiness and JSON syntax validity are separate concepts.
 		if (trimmed.length === 0) {
 			return {
 				ok: true,
@@ -227,6 +414,43 @@ export const jsonAdapter: DataDocumentAdapter = {
 			const value = JSON.parse(source) as unknown;
 			if (hasNonFiniteNumber(value)) {
 				throw new Error("JSON cannot contain non-finite numbers");
+			}
+			// Detect precision loss and duplicate members at the lexeme level:
+			// checking Number.isSafeInteger() after parsing cannot recover the
+			// original literal, and plain objects silently collapse duplicates.
+			// Unsafe documents stay editable as source but refuse tree edits so
+			// an unrelated field change can never rewrite untouched values.
+			const structural = scanJsonStructuralIssues(source);
+			if (structural) {
+				const diagnostics: NodeDiagnostic[] = [];
+				let treeSupported: boolean | undefined;
+				if (structural.unsafeNumbers.length > 0) {
+					treeSupported = false;
+					diagnostics.push(
+						createDiagnostic({
+							severity: "warning",
+							source: "parser",
+							message: `Tree editing disabled: number literal(s) ${structural.unsafeNumbers.slice(0, 3).join(", ")} cannot round-trip through binary64 without changing value. Use source mode.`,
+						}),
+					);
+				}
+				if (structural.duplicateKeys.length > 0) {
+					treeSupported = false;
+					diagnostics.push(
+						createDiagnostic({
+							severity: "warning",
+							source: "parser",
+							message: `Tree editing disabled: duplicate object member(s) ${structural.duplicateKeys.slice(0, 3).map((k) => JSON.stringify(k)).join(", ")} would be collapsed by tree editing. Use source mode or normalize explicitly.`,
+						}),
+					);
+				}
+				if (treeSupported === false) {
+					return {
+						ok: true,
+						document: { format: "json", value, treeSupported: false },
+						diagnostics,
+					};
+				}
 			}
 			return {
 				ok: true,
@@ -274,6 +498,15 @@ export const jsonAdapter: DataDocumentAdapter = {
 
 	applyOperation(document: ParsedDocument, operation: DataOperation): OperationResult {
 		const diagnostics: NodeDiagnostic[] = [];
+		if (document.treeSupported === false) {
+			const message = "Tree editing is disabled for this document (precision-unsafe numbers or duplicate keys); use source mode";
+			return {
+				ok: false,
+				document,
+				diagnostics: [createDiagnostic({ severity: "error", source: "operation", message })],
+				reason: message,
+			};
+		}
 		try {
 			assertFiniteJsonNumbers(document.value, "JSON document");
 			const next = applyOperationToValue(document.value, operation, diagnostics);
@@ -341,7 +574,7 @@ function applyOperationToValue(root: unknown, op: DataOperation, diagnostics: No
 					const reference = assertImmediateExistingChildPath(root, op.parentPath, op.referencePath);
 					if (reference.type !== "key") throw new Error("Object insert reference must be an object key");
 				}
-				if (!op.key) throw new Error("Object insert requires a key");
+				if (op.key === undefined) throw new Error("Object insert requires a key");
 				if (Object.prototype.hasOwnProperty.call(parent, op.key)) {
 					throw new Error(`Key "${op.key}" already exists`);
 				}
@@ -434,23 +667,29 @@ function applyOperationToValue(root: unknown, op: DataOperation, diagnostics: No
 			const current = assertExistingJsonPath(root, op.path, "Convert path");
 			const currentType = classifyValue(current);
 			if (currentType === op.nextType) return root;
-			const isLossy =
-				(currentType === "object" || currentType === "array") &&
-				current !== null &&
-				typeof current === "object" &&
-				(Array.isArray(current) ? current.length > 0 : Object.keys(current as Record<string, unknown>).length > 0);
-			if (isLossy) {
+			const converted = convertScalarPreserving(current, op.nextType);
+			const isContainer = currentType === "object" || currentType === "array";
+			const containerSize =
+				current !== null && typeof current === "object"
+					? Array.isArray(current)
+						? current.length
+						: Object.keys(current as Record<string, unknown>).length
+					: 0;
+			// Empty containers carry no content: converting {} -> 0 is not lossy.
+			const lossy = isContainer ? containerSize > 0 : converted.lossy;
+			if (lossy) {
 				diagnostics.push(
 					createDiagnostic({
 						severity: "warning",
 						source: "operation",
-						message: "Conversion discarded child values",
+						message: isContainer
+							? "Conversion discarded child values"
+							: "Conversion discarded scalar content",
 						path: op.path,
 					}),
 				);
 			}
-			const next = convertScalar(current, op.nextType);
-			return setAt(root, op.path, next);
+			return setAt(root, op.path, converted.value);
 		}
 	}
 }
@@ -514,24 +753,6 @@ function nextAvailableKey(parent: Record<string, unknown>, baseKey: string): str
 		n += 1;
 	}
 	return candidate;
-}
-
-function convertScalar(value: unknown, nextType: StructuredValueType): StructuredValue {
-	const currentType = classifyValue(value);
-	if (currentType === "string" && nextType === "number") {
-		const n = Number(value);
-		if (Number.isFinite(n)) return n;
-		return 0;
-	}
-	if (currentType === "string" && nextType === "boolean") {
-		const s = String(value).trim().toLowerCase();
-		if (s === "true") return true;
-		if (s === "false") return false;
-		return false;
-	}
-	if (currentType === "number" && nextType === "string") return String(value);
-	if (currentType === "boolean" && nextType === "string") return String(value);
-	return emptyValueForType(nextType);
 }
 
 export function getCanonicalIdAt(_document: ParsedDocument, path: DataPath): string {

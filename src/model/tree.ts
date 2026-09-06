@@ -22,9 +22,19 @@ export interface TreeNode {
 	index: number | null;
 	valueType: ValueType;
 	valuePreview: string;
+	/** Full semantic text for search; never truncated. Containers use "". */
+	searchText?: string;
 	childCount: number;
 	expandable: boolean;
 	metadata?: NodeMetadata;
+}
+
+/** Full searchable content for a scalar, without display truncation. */
+export function searchTextFor(value: unknown, valueType: ValueType): string {
+	if (valueType === "object" || valueType === "array") return "";
+	if (valueType === "null") return "null";
+	if (typeof value === "string") return value;
+	return String(value);
 }
 
 export function classifyValue(value: unknown): ValueType {
@@ -91,6 +101,7 @@ function walk(
 		index,
 		valueType,
 		valuePreview: valuePreview(value, valueType),
+		searchText: searchTextFor(value, valueType),
 		childCount: cc,
 		expandable,
 	});
