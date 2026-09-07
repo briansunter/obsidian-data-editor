@@ -3,6 +3,7 @@ import {
 	clearAllRecoveryCopies,
 	clearRecoveryForText,
 	discardRecoveryRecord,
+	findActionableRecovery,
 	readRecoveryCopy,
 	writeRecoveryCopy,
 } from "../src/app/recoveryStore";
@@ -12,46 +13,13 @@ import { yamlAdapter } from "../src/adapters/yamlAdapter";
 import { convertScalarPreserving } from "../src/model/operations";
 import { parseLosslessNumber } from "../src/model/numericFidelity";
 import { computeVisibleWindow, resolveRevealAnchor } from "../src/app/treeState";
+import { makeFakeStorage, useStorage, type FakeStorage } from "./helpers/fakeStorage";
 import type { TreeNode } from "../src/model/tree";
 
-// --- Controllable persistent storage ---------------------------------------
-
-interface FakeStorage extends Storage {
-	data: Map<string, string>;
-	/** Mutable denial flag: methods always consult this object, so tests can
-	 * flip storage health without swapping the backing map. */
-	failWrites: boolean;
-}
-
-function makeFakeStorage(): FakeStorage {
-	const data = new Map<string, string>();
-	const storage = {
-		data,
-		failWrites: false,
-		get length() {
-			return data.size;
-		},
-		key: (index: number) => [...data.keys()][index] ?? null,
-		getItem: (key: string) => data.get(key) ?? null,
-		setItem: (key: string, value: string) => {
-			if (storage.failWrites) throw new Error("storage denied");
-			data.set(key, value);
-		},
-		removeItem: (key: string) => {
-			data.delete(key);
-		},
-		clear: () => data.clear(),
-	};
-	return storage as FakeStorage;
-}
+// --- Controllable persistent storage (shared helper) -------------------------
 
 const globalScope = globalThis as Record<string, unknown>;
 const originalLocalStorage = globalScope.localStorage;
-
-function useStorage(storage: FakeStorage | undefined): void {
-	if (storage === undefined) delete globalScope.localStorage;
-	else globalScope.localStorage = storage;
-}
 
 afterEach(() => {
 	globalScope.localStorage = originalLocalStorage;
@@ -471,16 +439,43 @@ describe("per-record discard", () => {
 			writeRecoveryCopy(file, "pane-A-draft", "A failed", "pane-A");
 			writeRecoveryCopy(file, "pane-B-draft", "B failed", "pane-B");
 			const displayed = readRecoveryCopy(file);
-			expect(displayed).not.toBeNull();
-			const displayedSource = displayed?.source ?? "";
-			const displayedSession = displayed?.sessionId ?? "";
-			discardRecoveryRecord(file, displayedSession, displayedSource);
+			if (!displayed) throw new Error("no recovery displayed");
+			const result = discardRecoveryRecord(file, {
+				sessionId: displayed.sessionId,
+				rev: displayed.rev,
+				source: displayed.source,
+			});
+			expect(result.removed).toBe(true);
 			const next = readRecoveryCopy(file);
 			expect(next).not.toBeNull();
-			expect(next?.source).not.toBe(displayedSource);
+			expect(next?.source).not.toBe(displayed.source);
 			expect(["pane-A-draft", "pane-B-draft"]).toContain(next?.source ?? "");
 		} finally {
 			clearAllRecoveryCopies(file);
+		}
+	});
+
+	test("a stale banner cannot discard a newer version of the same record", () => {
+		for (const withStorage of [true, false]) {
+			const file = freshFile();
+			const fake = makeFakeStorage();
+			useStorage(withStorage ? fake : undefined);
+			try {
+				writeRecoveryCopy(file, "session-A-v1", "first failure", "session-A");
+				const displayed = readRecoveryCopy(file);
+				if (!displayed) throw new Error("no recovery displayed");
+				// The same session recovers a newer draft under its key.
+				writeRecoveryCopy(file, "session-A-v2", "second failure", "session-A");
+				const staleAttempt = discardRecoveryRecord(file, {
+					sessionId: displayed.sessionId,
+					rev: displayed.rev,
+					source: displayed.source,
+				});
+				expect(staleAttempt.removed).toBe(false);
+				expect(readRecoveryCopy(file)?.source).toBe("session-A-v2");
+			} finally {
+				clearAllRecoveryCopies(file);
+			}
 		}
 	});
 });
@@ -497,5 +492,57 @@ describe("resolveRevealAnchor", () => {
 		expect(resolveRevealAnchor("select", "sel", "match")).toBe("sel");
 		expect(resolveRevealAnchor("select", null, "match")).toBe("match");
 		expect(resolveRevealAnchor("select", "sel", null)).toBe("sel");
+	});
+});
+
+// --- P2: persistent updates win ties; fallbacks are superseded --------------
+
+describe("recovery backend precedence", () => {
+	test("a durable write wins a timestamp tie against its own fallback", () => {
+		const file = freshFile();
+		const fake = makeFakeStorage();
+		useStorage(fake);
+		const realNow = Date.now;
+		try {
+			Date.now = () => 9_999_999;
+			fake.failWrites = true;
+			const first = writeRecoveryCopy(file, "v1-volatile", "denied", "s1");
+			expect(first.durable).toBe(false);
+			fake.failWrites = false;
+			const second = writeRecoveryCopy(file, "v2-durable", "ok", "s1");
+			expect(second.durable).toBe(true);
+			expect(readRecoveryCopy(file)?.source).toBe("v2-durable");
+		} finally {
+			Date.now = realNow;
+			clearAllRecoveryCopies(file);
+		}
+	});
+
+	test("records are validated against the requested file identity", () => {
+		const fake = makeFakeStorage();
+		useStorage(fake);
+		try {
+			writeRecoveryCopy("a.json:copy.json", "other-file-draft", "x", "s1");
+			expect(readRecoveryCopy("a.json")).toBeNull();
+			expect(readRecoveryCopy("a.json:copy.json")?.source).toBe("other-file-draft");
+		} finally {
+			clearAllRecoveryCopies("a.json:copy.json");
+			clearAllRecoveryCopies("a.json");
+		}
+	});
+
+	test("discovery skips the current source and offers older divergent drafts", () => {
+		const file = freshFile();
+		const fake = makeFakeStorage();
+		useStorage(fake);
+		try {
+			writeRecoveryCopy(file, "older-divergent", "older", "s-old");
+			writeRecoveryCopy(file, "matching-current", "newest", "s-new");
+			expect(findActionableRecovery(file, "matching-current")?.source).toBe("older-divergent");
+			expect(findActionableRecovery(file, "something-else")?.source).toBe("matching-current");
+			expect(findActionableRecovery(file, "older-divergent")?.source).toBe("matching-current");
+		} finally {
+			clearAllRecoveryCopies(file);
+		}
 	});
 });

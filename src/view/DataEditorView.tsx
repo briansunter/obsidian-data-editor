@@ -59,6 +59,14 @@ export class DataEditorView extends FileView {
 			throw error;
 		}
 		if (generation !== this.loadGeneration) return;
+		// The outgoing root stayed mounted during the incoming read, so the
+		// draft may have changed after the first preservation above. Preserve
+		// again immediately before replacement: the window between the two
+		// preparations is synchronous teardown below, leaving no gap for
+		// further edits to escape.
+		const lateResult = await this.prepareCurrentSessionForUnload();
+		if (generation !== this.loadGeneration) return;
+		if (lateResult?.kind === "blocked") return;
 
 		this.loadedDataFile = {
 			file,

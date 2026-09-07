@@ -5,6 +5,7 @@ import type DataEditorPluginType from "../src/main";
 import type { DataEditorView as DataEditorViewType } from "../src/view/DataEditorView";
 import type { PrepareUnloadFn } from "../src/app/closeOutcome";
 import type { TFile, WorkspaceLeaf } from "obsidian";
+import { makeFakeStorage, useStorage } from "./helpers/fakeStorage";
 
 // Exercise the actual DataEditorView lifecycle with injected host services.
 // The obsidian and react-dom/client modules are stubbed because there is no
@@ -63,7 +64,10 @@ interface VaultHandler {
 	callback: (...args: Array<unknown>) => void;
 }
 
-function makeHarness(diskByPath: Record<string, string>) {
+function makeHarness(
+	diskByPath: Record<string, string>,
+	overrides?: { read?: (file: { path: string }) => Promise<string> },
+) {
 	const handlers: VaultHandler[] = [];
 	const offrefs: unknown[] = [];
 	const reads: string[] = [];
@@ -71,6 +75,7 @@ function makeHarness(diskByPath: Record<string, string>) {
 	const vault = {
 		read: (file: { path: string }) => {
 			reads.push(file.path);
+			if (overrides?.read) return overrides.read(file);
 			const text = diskByPath[file.path];
 			if (text === undefined) return Promise.reject(new Error("not found"));
 			return Promise.resolve(text);
@@ -173,6 +178,67 @@ describe("view honors blocked close results", () => {
 		await view.onLoadFile(tfile("b.json"));
 		expect(reads).toEqual(["a.json", "b.json"]);
 		expect(renders.length).toBe(2);
+	});
+
+	test("edits during a delayed incoming read are preserved before replacement", async () => {
+		resetSpies();
+		const fake = makeFakeStorage();
+		useStorage(fake);
+		const disk: Record<string, string> = { "a.json": '{"ok":true}', "b.json": '{"b":2}' };
+		let current = '{"ok":true}';
+		let acknowledged = '{"ok":true}';
+		let prepareCalls = 0;
+		let releaseRead!: (text: string) => void;
+		const readGate = new Promise<string>((resolve) => {
+			releaseRead = resolve;
+		});
+		const { view } = makeHarness(disk, {
+			read: (file) => (file.path === "b.json" ? readGate : Promise.resolve(disk[file.path] ?? "")),
+		});
+		try {
+			await view.onLoadFile(tfile("a.json"));
+			const { prepareSessionUnload } = await import("../src/app/sessionClose");
+			const { readRecoveryCopy } = await import("../src/app/recoveryStore");
+			registerPrepareUnload(() => {
+				prepareCalls += 1;
+				return prepareSessionUnload({
+					filePath: "a.json",
+					sessionId: "view-test-session",
+					canPersistSource: (candidate) => {
+						try {
+							JSON.parse(candidate);
+							return true;
+						} catch {
+							return false;
+						}
+					},
+					getRevision: () => 1,
+					getCurrentSource: () => current,
+					getSavedSource: () => acknowledged,
+					flush: () => Promise.resolve(),
+					saveNow: (text) => {
+						disk["a.json"] = text;
+						acknowledged = text;
+						return Promise.resolve();
+					},
+				});
+			});
+			const switching = view.onLoadFile(tfile("b.json"));
+			// The old draft turns invalid while the incoming read is pending.
+			current = "{invalid";
+			releaseRead('{"b":2}');
+			await switching;
+			// The valid disk file survives; the late invalid draft is recovered,
+			// not written through the normal save path — and the switch still
+			// completes because the draft is durably preserved.
+			expect(disk["a.json"]).toBe('{"ok":true}');
+			expect(prepareCalls).toBe(2);
+			expect(readRecoveryCopy("a.json")?.source).toBe("{invalid");
+			expect(loadedSessionOf(view)?.file.path).toBe("b.json");
+			expect(renders.length).toBe(2);
+		} finally {
+			useStorage(undefined);
+		}
 	});
 });
 

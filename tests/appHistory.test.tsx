@@ -1,9 +1,10 @@
 import { beforeAll, describe, expect, mock, test } from "bun:test";
-import { Window } from "happy-dom";
 import { act, createElement } from "react";
 import { DEFAULT_SETTINGS, type DataEditorSettings } from "../src/settingsModel";
 import { createObsidianMock } from "./helpers/fakeObsidian";
 import { createSourceEditorStub } from "./helpers/fakeSourceEditor";
+import { setupHappyDom } from "./helpers/fakeDom";
+import { clearAllRecoveryCopies, writeRecoveryCopy } from "../src/app/recoveryStore";
 
 // App-level history suite driven through a real DOM (happy-dom): tree
 // edits via row buttons and scalar inputs, source edits via the editor
@@ -12,29 +13,7 @@ import { createSourceEditorStub } from "./helpers/fakeSourceEditor";
 // edits, source edits, toolbar undo/redo, source-routed undo, and mode
 // switches must behave as ONE coherent history.
 
-const window = new Window({ url: "http://localhost/" });
-const g = globalThis as Record<string, unknown>;
-g.window = window;
-g.document = window.document;
-g.HTMLElement = window.HTMLElement;
-g.Element = window.Element;
-g.Node = window.Node;
-g.HTMLInputElement = window.HTMLInputElement;
-g.HTMLTextAreaElement = window.HTMLTextAreaElement;
-g.HTMLButtonElement = window.HTMLButtonElement;
-g.HTMLSelectElement = window.HTMLSelectElement;
-g.HTMLDivElement = window.HTMLDivElement;
-g.HTMLSpanElement = window.HTMLSpanElement;
-g.DocumentFragment = window.DocumentFragment;
-g.Event = window.Event;
-g.KeyboardEvent = window.KeyboardEvent;
-g.MouseEvent = window.MouseEvent;
-g.FocusEvent = window.FocusEvent;
-g.CustomEvent = window.CustomEvent;
-g.navigator = window.navigator;
-g.requestAnimationFrame = window.requestAnimationFrame.bind(window);
-g.cancelAnimationFrame = window.cancelAnimationFrame.bind(window);
-g.IS_REACT_ACT_ENVIRONMENT = true;
+const window = setupHappyDom();
 
 type AppComponent = typeof import("../src/app/DataEditorApp").default;
 
@@ -177,11 +156,12 @@ async function treeEditScalar(container: ParentNode, buttonIndex: number, text: 
 	await keydown(input, "Enter");
 }
 
-function clickButtonByText(container: ParentNode, text: string): Promise<Element | null> {
-	const buttons = queryAll(container, ".data-editor-toolbar button");
-	const target = buttons.find((b) => b.textContent?.trim() === text) ?? null;
-	if (!target) return Promise.resolve(null);
-	return click(target).then(() => target);
+async function clickButtonByText(container: ParentNode, text: string): Promise<Element> {
+	const buttons = queryAll(container, ".data-editor-container button");
+	const target = buttons.find((b) => b.textContent?.trim() === text);
+	if (!target) throw new Error(`missing button: ${text}`);
+	await click(target);
+	return target;
 }
 
 describe("single shared editing history through the DOM", () => {
@@ -266,4 +246,54 @@ describe("single shared editing history through the DOM", () => {
 			await app.unmount();
 		}
 	});
+
+	test("restoring a recovery draft abandons the redo branch", async () => {
+		writeRecoveryCopy("history-test.json", '{"r":true}', "earlier failure", "other-pane");
+		const app = await mountApp();
+		try {
+			expect(query(app.container, ".data-editor-recovery-banner")).not.toBeNull();
+			await typeSource(app.container, '{"a": 1, "b": 0}');
+			await click(query(app.container, 'button[aria-label="Undo"]'));
+			expect(sourceText(app.container)).toBe(INITIAL);
+			expect(
+				(query(app.container, 'button[aria-label="Redo"]') as HTMLButtonElement).disabled,
+			).toBe(false);
+			await clickButtonByText(app.container, "Restore draft");
+			expect(sourceText(app.container)).toBe('{"r":true}');
+			// The pre-restore redo branch must be gone.
+			expect(
+				(query(app.container, 'button[aria-label="Redo"]') as HTMLButtonElement).disabled,
+			).toBe(true);
+			await click(query(app.container, 'button[aria-label="Undo"]'));
+			expect(sourceText(app.container)).toBe(INITIAL);
+		} finally {
+			await app.unmount();
+			clearAllRecoveryCopies("history-test.json");
+		}
+	});
+
+	test("one-result search navigation recenters the window after selection", async () => {
+		// Large DOM: allow extra time for the windowed renders.
+		const items: number[] = [];
+		for (let i = 0; i < 2500; i++) items.push(i);
+		const app = await mountApp(JSON.stringify(items));
+		try {
+			const searchBox = query(app.container, 'input[aria-label="Search keys, values, and paths"]');
+			await act(async () => {
+				setFieldValue(searchBox as HTMLInputElement, "2499");
+			});
+			// Select the root row, handing window control to selection: the
+			// distant match leaves the rendered window.
+			const rows = queryAll(app.container, ".data-editor-row");
+			if (!rows[0]) throw new Error("no rows rendered");
+			await click(rows[0]);
+			expect(query(app.container, ".data-editor-tree").textContent ?? "").not.toContain("2499");
+			// A single Next traversal hands control back to the match even
+			// though the result index cannot advance.
+			await click(query(app.container, 'button[title="Next search result"]'));
+			expect(query(app.container, ".data-editor-tree").textContent ?? "").toContain("2499");
+		} finally {
+			await app.unmount();
+		}
+	}, 30000);
 });

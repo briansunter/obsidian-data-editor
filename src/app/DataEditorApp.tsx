@@ -36,7 +36,7 @@ import type { CloseResult, PrepareUnloadFn } from "./closeOutcome";
 import {
 	clearRecoveryForText,
 	discardRecoveryRecord,
-	readRecoveryCopy,
+	findActionableRecovery,
 } from "./recoveryStore";
 import { nextSavedBaseline, prepareSessionUnload } from "./sessionClose";
 import {
@@ -141,26 +141,32 @@ export default function DataEditorApp({
 		reason: string;
 		savedAt: number;
 		sessionId: string;
+		rev: string;
 	} | null>(null);
 
-	/** After discarding one record, offer the next remaining candidate. */
+	const showRecoveryNotice = useCallback(
+		(record: { source: string; reason: string; savedAt: number; sessionId: string; rev: string }) => {
+			setRecoveryNotice({
+				source: record.source,
+				reason: record.reason,
+				savedAt: record.savedAt,
+				sessionId: record.sessionId,
+				rev: record.rev,
+			});
+		},
+		[],
+	);
+
+	/** Offer the newest draft that differs from the displayed source. */
 	const advanceRecoveryNotice = useCallback(() => {
 		try {
-			const next = readRecoveryCopy(filePath);
-			if (next && next.source !== sourceRef.current) {
-				setRecoveryNotice({
-					source: next.source,
-					reason: next.reason,
-					savedAt: next.savedAt,
-					sessionId: next.sessionId,
-				});
-			} else {
-				setRecoveryNotice(null);
-			}
+			const next = findActionableRecovery(filePath, sourceRef.current);
+			if (next) showRecoveryNotice(next);
+			else setRecoveryNotice(null);
 		} catch {
 			setRecoveryNotice(null);
 		}
-	}, [filePath]);
+	}, [filePath, showRecoveryNotice]);
 	const initializedExpanded = useRef(false);
 	const lastHistoryEditRef = useRef<HistoryEditMeta | null>(null);
 	const revisionRef = useRef(0);
@@ -213,24 +219,21 @@ export default function DataEditorApp({
 		initializedExpanded.current = false;
 		lastHistoryEditRef.current = null;
 		cancel();
-		// Surface a durable recovery copy left by a previous interrupted
-		// close, so the draft is recoverable instead of silently gone.
+		// Surface a recovery copy left by a previous interrupted close,
+		// so the draft is recoverable instead of silently gone. Skips the
+		// newest record when it merely matches the displayed source so an
+		// older divergent draft is still offered.
 		try {
-			const recovered = readRecoveryCopy(filePath);
-			if (recovered && recovered.source !== initialSource) {
-				setRecoveryNotice({
-					source: recovered.source,
-					reason: recovered.reason,
-					savedAt: recovered.savedAt,
-					sessionId: recovered.sessionId,
-				});
+			const recovered = findActionableRecovery(filePath, initialSource);
+			if (recovered) {
+				showRecoveryNotice(recovered);
 			} else {
 				setRecoveryNotice(null);
 			}
 		} catch {
 			setRecoveryNotice(null);
 		}
-	}, [initialSource, filePath, cancel]);
+	}, [initialSource, filePath, cancel, showRecoveryNotice]);
 
 	const parseResult = useMemo(() => {
 		if (!adapter) return null;
@@ -480,10 +483,10 @@ export default function DataEditorApp({
 		setExpandedIds(new Set([ROOT_ID]));
 	}, []);
 
-	const lastNavRef = useRef<"search" | "select">("select");
+	const [navOrigin, setNavOrigin] = useState<"search" | "select">("select");
 
 	const handleSelect = useCallback((node: TreeNode) => {
-		lastNavRef.current = "select";
+		setNavOrigin("select");
 		setSelectedId(node.id);
 	}, []);
 
@@ -496,7 +499,7 @@ export default function DataEditorApp({
 				const next = idx < 0 ? 0 : Math.min(rows.length - 1, idx + 1);
 				const target = rows[next];
 				if (target) {
-					lastNavRef.current = "select";
+					setNavOrigin("select");
 					setSelectedId(target.id);
 				}
 			} else if (e.key === "ArrowUp") {
@@ -504,7 +507,7 @@ export default function DataEditorApp({
 				const prev = Math.max(0, idx - 1);
 				const target = rows[prev];
 				if (target) {
-					lastNavRef.current = "select";
+					setNavOrigin("select");
 					setSelectedId(target.id);
 				}
 			} else if (e.key === "ArrowRight") {
@@ -618,17 +621,17 @@ export default function DataEditorApp({
 
 	const handleSearchNext = useCallback(() => {
 		if (search.orderedIds.length === 0) return;
-		lastNavRef.current = "search";
+		setNavOrigin("search");
 		setSearchIndex((idx) => (idx + 1) % search.orderedIds.length);
 	}, [search.orderedIds.length]);
 
 	const handleSearchPrev = useCallback(() => {
 		if (search.orderedIds.length === 0) return;
-		lastNavRef.current = "search";
+		setNavOrigin("search");
 		setSearchIndex((idx) => (idx - 1 + search.orderedIds.length) % search.orderedIds.length);
 	}, [search.orderedIds.length]);
 
-	const revealAnchor = resolveRevealAnchor(lastNavRef.current, selectedId, currentMatchId);
+	const revealAnchor = resolveRevealAnchor(navOrigin, selectedId, currentMatchId);
 
 	const handleModeChange = useCallback(
 		(next: ViewMode) => {
@@ -849,6 +852,8 @@ export default function DataEditorApp({
 							setUndoStack((prev) => pushBoundedUndo(prev, source));
 							lastHistoryEditRef.current = { kind: "structured", at: Date.now() };
 							revisionRef.current += 1;
+							// Restoring is a new edit: abandon the old redo branch.
+							setRedoStack([]);
 							setSource(recoveryNotice.source);
 							scheduleIfSavable(recoveryNotice.source);
 							setRecoveryNotice(null);
@@ -859,14 +864,14 @@ export default function DataEditorApp({
 					<button
 						type="button"
 						onClick={() => {
-							// Discard only the displayed record; other
-							// panes' drafts survive and the next remaining
-							// candidate is offered afterwards.
-							discardRecoveryRecord(
-								filePath,
-								recoveryNotice.sessionId,
-								recoveryNotice.source,
-							);
+							// Discard exactly the reviewed version. If the
+							// stored record changed meanwhile, it is left
+							// intact and the banner refreshes to it.
+							discardRecoveryRecord(filePath, {
+								sessionId: recoveryNotice.sessionId,
+								rev: recoveryNotice.rev,
+								source: recoveryNotice.source,
+							});
 							advanceRecoveryNotice();
 						}}
 					>
@@ -898,7 +903,7 @@ export default function DataEditorApp({
 				}}
 				onModeChange={handleModeChange}
 				onSearchChange={(q) => {
-					lastNavRef.current = "search";
+					setNavOrigin("search");
 					setSearchQuery(q);
 					setSearchIndex(0);
 				}}

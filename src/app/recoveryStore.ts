@@ -5,19 +5,29 @@
  * - `writeRecoveryCopy` returns `{ durable: true }` only when the record
  *   reached persistent storage. A volatile memory fallback keeps the draft
  *   while the process lives, but must NOT authorize destructive teardown.
- * - Records carry a per-mount `sessionId` so two panes with divergent
- *   drafts for the same file do not overwrite each other. Reads return the
- *   newest record across sessions and backends (a stale persistent record
- *   never shadows a newer fallback copy).
+ * - Records carry a per-mount `sessionId` plus an immutable per-write `rev`
+ *   so two panes do not collide and a stale UI decision cannot delete a
+ *   newer version of the same session's draft.
+ * - Reads return the newest record across sessions and backends; ties break
+ *   toward persistent storage. A stored record is only trusted for a file
+ *   when its decoded `filePath` matches (key prefixes alone can be
+ *   ambiguous, e.g. `a.json` vs `a.json:copy.json`).
  * - Records have their own lifecycle: they are removed only by explicit
- *   discard (`clearAllRecoveryCopies`) or when their exact content reaches
- *   disk (`clearRecoveryForText`). A clean editor baseline never implies
- *   that a separate recovery draft is obsolete.
+ *   per-record discard, by content-match when that content reaches disk, or
+ *   by explicit discard-all. A clean editor baseline never implies that a
+ *   separate recovery draft is obsolete.
  */
 
 export interface RecoveryRecord {
 	filePath: string;
 	sessionId: string;
+	/** Immutable identity of this exact write; discard must match it. */
+	rev: string;
+	/**
+	 * Process-wide monotonic write order. Breaks wall-clock ties (two
+	 * writes in the same millisecond) so "newest" is well-defined.
+	 */
+	seq: number;
 	source: string;
 	savedAt: number;
 	reason: string;
@@ -26,12 +36,20 @@ export interface RecoveryRecord {
 export interface RecoveryWriteResult {
 	id: string;
 	durable: boolean;
+	rev: string;
 }
 
 const KEY_PREFIX = "obsidian-data-editor:recovery:";
 
 /** Key shape used before per-session records were introduced. */
 const LEGACY_SESSION_ID = "legacy-migrated";
+
+let revSeq = 0;
+
+function nextRev(savedAt: number): { rev: string; seq: number } {
+	revSeq += 1;
+	return { rev: `${savedAt.toString(36)}-${revSeq.toString(36)}`, seq: revSeq };
+}
 
 function recoveryKey(filePath: string, sessionId: string): string {
 	return `${KEY_PREFIX}${filePath}:${sessionId}`;
@@ -53,26 +71,38 @@ function storage(): Storage | null {
 
 const memoryFallback = new Map<string, RecoveryRecord>();
 
-function readStoredRecord(store: Storage, key: string): RecoveryRecord | null {
+function isRecordShape(value: unknown): value is RecoveryRecord {
+	if (typeof value !== "object" || value === null) return false;
+	const record = value as Record<string, unknown>;
+	return (
+		typeof record.filePath === "string" &&
+		typeof record.sessionId === "string" &&
+		typeof record.source === "string" &&
+		typeof record.savedAt === "number"
+	);
+}
+
+function toRecord(filePath: string, parsed: Partial<RecoveryRecord> & { reason?: unknown }): RecoveryRecord | null {
+	if (!isRecordShape(parsed)) return null;
+	// A stored record is only trusted for the requested file when its
+	// decoded identity matches; raw key prefixes alone can be ambiguous.
+	if (parsed.filePath !== filePath) return null;
+	return {
+		filePath: parsed.filePath,
+		sessionId: parsed.sessionId,
+		rev: typeof parsed.rev === "string" ? parsed.rev : `norev-${parsed.savedAt}`,
+		seq: typeof parsed.seq === "number" ? parsed.seq : 0,
+		source: parsed.source,
+		savedAt: parsed.savedAt,
+		reason: typeof parsed.reason === "string" ? parsed.reason : "",
+	};
+}
+
+function readStoredRecord(store: Storage, key: string, filePath: string): RecoveryRecord | null {
 	try {
 		const raw = store.getItem(key);
 		if (!raw) return null;
-		const parsed = JSON.parse(raw) as Partial<RecoveryRecord>;
-		if (
-			typeof parsed.filePath !== "string" ||
-			typeof parsed.sessionId !== "string" ||
-			typeof parsed.source !== "string" ||
-			typeof parsed.savedAt !== "number"
-		) {
-			return null;
-		}
-		return {
-			filePath: parsed.filePath,
-			sessionId: parsed.sessionId,
-			source: parsed.source,
-			savedAt: parsed.savedAt,
-			reason: typeof parsed.reason === "string" ? parsed.reason : "",
-		};
+		return toRecord(filePath, JSON.parse(raw) as Partial<RecoveryRecord>);
 	} catch {
 		return null;
 	}
@@ -97,12 +127,22 @@ function memoryKeysForFile(filePath: string): string[] {
 	return [...memoryFallback.keys()].filter((key) => key.startsWith(prefix));
 }
 
-function newestOf(records: Array<RecoveryRecord | null>): RecoveryRecord | null {
-	let best: RecoveryRecord | null = null;
-	for (const record of records) {
-		if (record && (!best || record.savedAt >= best.savedAt)) best = record;
+function betterCandidate(
+	current: { record: RecoveryRecord; durable: boolean } | null,
+	next: { record: RecoveryRecord; durable: boolean } | null,
+): { record: RecoveryRecord; durable: boolean } | null {
+	if (!next) return current;
+	if (!current) return next;
+	if (next.record.savedAt !== current.record.savedAt) {
+		return next.record.savedAt > current.record.savedAt ? next : current;
 	}
-	return best;
+	// Wall-clock tie: the later write (higher sequence) wins, so a durable
+	// update never loses to its own superseded fallback.
+	if (next.record.seq !== current.record.seq) {
+		return next.record.seq > current.record.seq ? next : current;
+	}
+	if (next.durable !== current.durable) return next.durable ? next : current;
+	return next;
 }
 
 export function writeRecoveryCopy(
@@ -111,19 +151,31 @@ export function writeRecoveryCopy(
 	reason: string,
 	sessionId: string,
 ): RecoveryWriteResult {
-	const record: RecoveryRecord = { filePath, sessionId, source, savedAt: Date.now(), reason };
+	const savedAt = Date.now();
+	const identity = nextRev(savedAt);
+	const record: RecoveryRecord = {
+		filePath,
+		sessionId,
+		rev: identity.rev,
+		seq: identity.seq,
+		source,
+		savedAt,
+		reason,
+	};
 	const key = recoveryKey(filePath, sessionId);
 	const store = storage();
 	if (store) {
 		try {
 			store.setItem(key, JSON.stringify(record));
-			return { id: key, durable: true };
+			// A durable write supersedes any volatile fallback for the key.
+			memoryFallback.delete(key);
+			return { id: key, durable: true, rev: record.rev };
 		} catch {
 			// Fall through to the volatile memory fallback below.
 		}
 	}
 	memoryFallback.set(key, record);
-	return { id: `memory:${key}`, durable: false };
+	return { id: `memory:${key}`, durable: false, rev: record.rev };
 }
 
 interface LegacyRecord {
@@ -141,7 +193,8 @@ function readLegacyRecord(store: Storage, filePath: string): LegacyRecord | null
 		if (
 			typeof parsed.filePath !== "string" ||
 			typeof parsed.source !== "string" ||
-			typeof parsed.savedAt !== "number"
+			typeof parsed.savedAt !== "number" ||
+			parsed.filePath !== filePath
 		) {
 			return null;
 		}
@@ -166,11 +219,15 @@ function readLegacyRecord(store: Storage, filePath: string): LegacyRecord | null
 function migrateLegacyRecord(store: Storage, filePath: string): RecoveryRecord | null {
 	const legacy = readLegacyRecord(store, filePath);
 	if (!legacy) return null;
+	const savedAt = legacy.savedAt;
+	const identity = nextRev(savedAt);
 	const migrated: RecoveryRecord = {
 		filePath: legacy.filePath,
 		sessionId: LEGACY_SESSION_ID,
+		rev: identity.rev,
+		seq: 0,
 		source: legacy.source,
-		savedAt: legacy.savedAt,
+		savedAt,
 		reason: legacy.reason ?? "",
 	};
 	try {
@@ -187,19 +244,47 @@ function migrateLegacyRecord(store: Storage, filePath: string): RecoveryRecord |
 	return migrated;
 }
 
-export function readRecoveryCopy(filePath: string): RecoveryRecord | null {
+function collectCandidates(filePath: string): Array<{ record: RecoveryRecord; durable: boolean }> {
+	const out: Array<{ record: RecoveryRecord; durable: boolean }> = [];
 	const store = storage();
-	const candidates: Array<RecoveryRecord | null> = [];
 	if (store) {
 		for (const key of storedKeysForFile(store, filePath)) {
-			candidates.push(readStoredRecord(store, key));
+			const record = readStoredRecord(store, key, filePath);
+			if (record) out.push({ record, durable: true });
 		}
-		candidates.push(migrateLegacyRecord(store, filePath));
+		const migrated = migrateLegacyRecord(store, filePath);
+		if (migrated) out.push({ record: migrated, durable: true });
 	}
 	for (const key of memoryKeysForFile(filePath)) {
-		candidates.push(memoryFallback.get(key) ?? null);
+		const record = memoryFallback.get(key) ?? null;
+		if (record && record.filePath === filePath) out.push({ record, durable: false });
 	}
-	return newestOf(candidates);
+	return out;
+}
+
+export function readRecoveryCopy(filePath: string): RecoveryRecord | null {
+	let best: { record: RecoveryRecord; durable: boolean } | null = null;
+	for (const candidate of collectCandidates(filePath)) {
+		best = betterCandidate(best, candidate);
+	}
+	return best?.record ?? null;
+}
+
+/**
+ * Newest record whose content differs from the displayed source — the next
+ * actionable draft. A record matching the current source is not offered,
+ * but it must not hide an older divergent one either.
+ */
+export function findActionableRecovery(
+	filePath: string,
+	currentSource: string,
+): RecoveryRecord | null {
+	let best: { record: RecoveryRecord; durable: boolean } | null = null;
+	for (const candidate of collectCandidates(filePath)) {
+		if (candidate.record.source === currentSource) continue;
+		best = betterCandidate(best, candidate);
+	}
+	return best?.record ?? null;
 }
 
 /**
@@ -212,43 +297,75 @@ export function clearRecoveryForText(filePath: string, diskText: string): void {
 	if (store) {
 		for (const key of storedKeysForFile(store, filePath)) {
 			try {
-				if (readStoredRecord(store, key)?.source === diskText) store.removeItem(key);
+				if (readStoredRecord(store, key, filePath)?.source === diskText) {
+					store.removeItem(key);
+				}
 			} catch {
 				// Ignore storage failures on cleanup.
 			}
 		}
 	}
 	for (const key of memoryKeysForFile(filePath)) {
-		if (memoryFallback.get(key)?.source === diskText) memoryFallback.delete(key);
+		const record = memoryFallback.get(key);
+		if (record && record.filePath === filePath && record.source === diskText) {
+			memoryFallback.delete(key);
+		}
 	}
 }
 
+export interface DiscardTarget {
+	sessionId: string;
+	rev: string;
+	source: string;
+}
+
 /**
- * Discard exactly one displayed recovery record, addressed by its session
- * identity. Other panes' records for the same file survive. A leftover
- * legacy record holding the same content is removed with it; an unrelated
- * legacy draft is left alone.
+ * Discard exactly the reviewed record version. The stored record is
+ * compared by session identity, immutable revision, and content: if it
+ * changed since the user reviewed it (e.g. the same session recovered a
+ * newer draft), it is left intact and `removed` is false so the caller can
+ * refresh the banner instead of destroying the newer draft.
  */
-export function discardRecoveryRecord(filePath: string, sessionId: string, source: string): void {
-	const key = recoveryKey(filePath, sessionId);
+export function discardRecoveryRecord(
+	filePath: string,
+	expected: DiscardTarget,
+): { removed: boolean } {
+	const key = recoveryKey(filePath, expected.sessionId);
+	const matches = (record: RecoveryRecord | null | undefined): boolean =>
+		!!record &&
+		record.filePath === filePath &&
+		record.sessionId === expected.sessionId &&
+		record.rev === expected.rev &&
+		record.source === expected.source;
 	const store = storage();
 	if (store) {
 		try {
-			store.removeItem(key);
+			const raw = store.getItem(key);
+			const stored = raw
+				? toRecord(filePath, JSON.parse(raw) as Partial<RecoveryRecord>)
+				: null;
+			if (!stored) {
+				// No versioned record: fall through to the legacy check below.
+			} else if (matches(stored)) {
+				store.removeItem(key);
+			} else {
+				return { removed: false };
+			}
 		} catch {
-			// Ignore storage failures on cleanup.
+			return { removed: false };
 		}
 		try {
-			if (readLegacyRecord(store, filePath)?.source === source) {
+			if (readLegacyRecord(store, filePath)?.source === expected.source) {
 				store.removeItem(legacyKey(filePath));
 			}
 		} catch {
 			// Ignore storage failures on cleanup.
 		}
 	}
-	if (memoryFallback.get(key)?.source === source || memoryFallback.has(key)) {
-		memoryFallback.delete(key);
-	}
+	const fallback = memoryFallback.get(key);
+	if (fallback && !matches(fallback)) return { removed: false };
+	if (fallback) memoryFallback.delete(key);
+	return { removed: true };
 }
 
 /** Explicit user discard-all (or test teardown): remove every record for the file. */

@@ -38,6 +38,7 @@ import { json } from "@codemirror/lang-json";
 import { yaml } from "@codemirror/lang-yaml";
 import type { DataFormat } from "../view/viewTypes";
 import type { NodeDiagnostic } from "../model/diagnostics";
+import { routeNativeHistoryInput } from "./sourceHistoryBridge";
 
 interface CodeMirrorSourceProps {
 	value: string;
@@ -139,6 +140,22 @@ export default function CodeMirrorSource({
 				onChangeRef.current(update.state.doc.toString());
 			}
 		});
+		// Native undo/redo bridge: CodeMirror's own history owns a
+		// beforeinput handler for historyUndo/historyRedo. With the history
+		// extension removed in favor of the single session-owned stack,
+		// browser/host native undo events are routed to the same app
+		// callbacks as Mod-Z instead of falling back to default handling.
+		const nativeHistoryBridge = EditorView.domEventHandlers({
+			beforeinput: (event) => {
+				const handled = routeNativeHistoryInput(
+					event.inputType,
+					() => onUndoRef.current(),
+					() => onRedoRef.current(),
+				);
+				if (handled) event.preventDefault();
+				return handled;
+			},
+		});
 
 		const view = new EditorView({
 			state: EditorState.create({
@@ -201,6 +218,7 @@ export default function CodeMirrorSource({
 					]),
 					language,
 					updateListener,
+					nativeHistoryBridge,
 					EditorView.theme({
 						"&": { height: "100%", fontSize: "13px" },
 						".cm-scroller": { fontFamily: "var(--font-monospace)" },
