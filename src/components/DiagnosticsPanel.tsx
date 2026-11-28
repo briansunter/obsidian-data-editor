@@ -15,7 +15,7 @@ export default function DiagnosticsPanel({ diagnostics, onSelect }: DiagnosticsP
 					<>
 						<span className="data-editor-diagnostic-severity">{d.severity}</span>
 						<span className="data-editor-diagnostic-path">
-							{d.path ? pathToJsonPointer(d.path) || "/" : "·"}
+							{d.path ? pathToJsonPointer(d.path) || "root" : ""}
 						</span>
 						<span className="data-editor-diagnostic-message">{d.message}</span>
 					</>

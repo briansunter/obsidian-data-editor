@@ -129,7 +129,6 @@ describe("accessible component markup", () => {
 				onMoveDown: noOp,
 				onCopyPath: noOp,
 				onConvertType: noOp,
-				onKeyDown: noOp,
 			}),
 		);
 
@@ -140,7 +139,7 @@ describe("accessible component markup", () => {
 		expect(currentMatchTag).toContain('aria-current="true"');
 		expect(currentMatchTag).not.toContain("aria-selected");
 		expect(markup).toContain('aria-label="Add child"');
-		expect(markup).toContain('aria-label="Convert type" aria-haspopup="menu" aria-expanded="false"');
+		expect(markup).toMatch(/<select[^>]*aria-label="Convert type"/);
 		expect(markup).toContain('aria-label="Copy path"');
 		expect(markup).toContain('aria-label="Edit key"');
 		expect(markup).not.toContain('aria-label="Add child" tabindex="-1"');

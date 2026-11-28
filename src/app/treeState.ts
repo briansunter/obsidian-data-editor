@@ -121,12 +121,13 @@ export function findSearchMatches(rows: TreeNode[], query: string): SearchResult
 	const valueIds = new Set<string>();
 	const orderedIds: string[] = [];
 	const ancestors = new Set<string>();
-	const partial = rows.length >= MAX_SEARCH_ROWS;
-	const byId = new Map(rows.map((row) => [row.id, row]));
+	const partial = rows.length > MAX_SEARCH_ROWS;
+	const parents = new Map<string, string | null>();
 	const limit = Math.min(rows.length, MAX_SEARCH_ROWS);
 	for (let i = 0; i < limit; i++) {
 		const row = rows[i];
 		if (!row) continue;
+		parents.set(row.id, row.parentId);
 		const keyHit = row.key !== null && row.key.toLowerCase().includes(normalizedQuery);
 		const pathString = pathToJsonPointer(row.path).toLowerCase();
 		const pathHit = pathString.length > 0 && pathString.includes(normalizedQuery);
@@ -138,11 +139,9 @@ export function findSearchMatches(rows: TreeNode[], query: string): SearchResult
 		if (keyHit || valueHit || pathHit) {
 			orderedIds.push(row.id);
 			let parentId = row.parentId;
-			const visitedParents = new Set<string>();
-			while (parentId && !visitedParents.has(parentId)) {
+			while (parentId && !ancestors.has(parentId)) {
 				ancestors.add(parentId);
-				visitedParents.add(parentId);
-				parentId = byId.get(parentId)?.parentId ?? null;
+				parentId = parents.get(parentId) ?? null;
 			}
 		}
 	}

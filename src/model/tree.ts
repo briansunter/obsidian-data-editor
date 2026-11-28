@@ -29,6 +29,13 @@ export interface TreeNode {
 	metadata?: NodeMetadata;
 }
 
+/** Normal rendering uses the expansion set. Search can walk a bounded subtree. */
+export type TreeExpansion = ReadonlySet<string> | ((row: TreeNode) => boolean);
+
+export function visitChildren(row: TreeNode, expanded: TreeExpansion): boolean {
+	return row.childCount > 0 && (typeof expanded === "function" ? expanded(row) : expanded.has(row.id));
+}
+
 /** Full searchable content for a scalar, without display truncation. */
 export function searchTextFor(value: unknown, valueType: ValueType): string {
 	if (valueType === "object" || valueType === "array") return "";
@@ -70,9 +77,9 @@ export function childCountOf(value: unknown): number {
 	return 0;
 }
 
-export function buildTreeRows(value: unknown, format: DataFormat, expanded: Set<string>): TreeNode[] {
+export function buildTreeRows(value: unknown, format: DataFormat, expanded: TreeExpansion, maxRows = Infinity): TreeNode[] {
 	const rows: TreeNode[] = [];
-	walk(value, pathRoot(format), null, 0, null, null, expanded, rows);
+	if (maxRows > 0) walk(value, pathRoot(format), null, 0, null, null, expanded, rows, maxRows);
 	return rows;
 }
 
@@ -83,15 +90,16 @@ function walk(
 	depth: number,
 	key: string | null,
 	index: number | null,
-	expanded: Set<string>,
+	expanded: TreeExpansion,
 	out: TreeNode[],
+	maxRows: number,
 ): void {
 	const id = pathToCanonicalId(path);
 	const valueType = classifyValue(value);
 	const cc = childCountOf(value);
 	const expandable = valueType === "object" || valueType === "array";
 	const kind: DataNodeKind = valueType === "object" ? "object" : valueType === "array" ? "array" : "scalar";
-	out.push({
+	const row: TreeNode = {
 		id,
 		path,
 		parentId,
@@ -104,17 +112,19 @@ function walk(
 		searchText: searchTextFor(value, valueType),
 		childCount: cc,
 		expandable,
-	});
-	if (!expandable || cc === 0) return;
-	if (!expanded.has(id)) return;
+	};
+	out.push(row);
+	if (out.length >= maxRows || !visitChildren(row, expanded)) return;
 	if (valueType === "array") {
 		const arr = value as unknown[];
-		for (let i = 0; i < arr.length; i++) {
-			walk(arr[i], pathAppend(path, { type: "index", index: i }), id, depth + 1, null, i, expanded, out);
+		for (let i = 0; i < arr.length && out.length < maxRows; i++) {
+			walk(arr[i], pathAppend(path, { type: "index", index: i }), id, depth + 1, null, i, expanded, out, maxRows);
 		}
 	} else {
-		for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-			walk(v, pathAppend(path, { type: "key", key: k }), id, depth + 1, k, null, expanded, out);
+		const object = value as Record<string, unknown>;
+		for (const k of Object.keys(object)) {
+			if (out.length >= maxRows) break;
+			walk(object[k], pathAppend(path, { type: "key", key: k }), id, depth + 1, k, null, expanded, out, maxRows);
 		}
 	}
 }

@@ -297,3 +297,92 @@ describe("single shared editing history through the DOM", () => {
 		}
 	}, 30000);
 });
+
+describe("tree editing and navigation", () => {
+	test.each(['{"rate":1.00}', '{"rate":-0}'])("leaving an unchanged number preserves %s and its history", async (original) => {
+		const app = await mountApp(original);
+		try {
+			await click(query(app.container, 'button[title="Edit value"]'));
+			await keydown(query(app.container, '[aria-label="Edit number value"]'), "Enter");
+			expect(sourceText(app.container)).toBe(original);
+			expect(query(app.container, 'button[aria-label="Undo"]').hasAttribute("disabled")).toBe(true);
+			expect(query(app.container, 'button[aria-label="Save now"]').hasAttribute("disabled")).toBe(true);
+		} finally {
+			await app.unmount();
+		}
+	});
+
+	test("type selection converts the selected scalar through shared undo history", async () => {
+		const app = await mountApp('{"enabled":"true"}');
+		try {
+			const row = query(app.container, '[role="treeitem"][aria-level="2"]');
+			await click(row);
+			const select = query(row, 'select[aria-label="Convert type"]') as HTMLSelectElement;
+			await act(async () => {
+				select.value = "boolean";
+				select.dispatchEvent(domEvent(new window.Event("change", { bubbles: true })));
+			});
+			expect(JSON.parse(sourceText(app.container))).toEqual({ enabled: true });
+			await click(query(app.container, 'button[aria-label="Undo"]'));
+			expect(sourceText(app.container)).toBe('{"enabled":"true"}');
+		} finally {
+			await app.unmount();
+		}
+	});
+
+	test("keyboard navigation visits children, parents and endpoints", async () => {
+		const app = await mountApp('{"group":{"first":1},"last":2}');
+		try {
+			const tree = query(app.container, '[role="tree"]');
+			const selectedKey = () => query(tree, '[aria-selected="true"] .data-editor-key').textContent;
+			await keydown(tree, "Home");
+			expect(selectedKey()).toBe("root");
+			await keydown(tree, "ArrowRight");
+			expect(selectedKey()).toBe("group");
+			await keydown(tree, "ArrowRight");
+			expect(selectedKey()).toBe("first");
+			await keydown(tree, "ArrowLeft");
+			expect(selectedKey()).toBe("group");
+			await keydown(tree, "ArrowLeft");
+			expect(query(tree, '[aria-selected="true"]').getAttribute("aria-expanded")).toBe("false");
+			await keydown(tree, "End");
+			expect(selectedKey()).toBe("last");
+		} finally {
+			await app.unmount();
+		}
+	});
+
+	test("repeating a single search result reveals it after its branch was collapsed", async () => {
+		const app = await mountApp('{"group":{"name":"needle"}}');
+		try {
+			const search = query(app.container, 'input[type="search"]') as HTMLInputElement;
+			await act(async () => { setFieldValue(search, "needle"); });
+			expect(query(app.container, '[aria-current="true"] .data-editor-key').textContent).toBe("name");
+			await click(query(app.container, 'button[aria-label="Collapse all"]'));
+			expect(app.container.querySelector('[aria-current="true"]')).toBeNull();
+			await keydown(search, "Enter");
+			expect(query(app.container, '[aria-current="true"] .data-editor-key').textContent).toBe("name");
+			await keydown(search, "Escape");
+			expect(search.value).toBe("");
+			expect(app.container.querySelector('[aria-current="true"]')).toBeNull();
+		} finally {
+			await app.unmount();
+		}
+	});
+
+	test("parse errors show the active source mode and recover the preferred split", async () => {
+		const app = await mountApp();
+		try {
+			await clickButtonByText(app.container, "Split");
+			await typeSource(app.container, '{"');
+			expect(query(app.container, '.data-editor-mode-switch [aria-pressed="true"]').textContent).toBe("Source");
+			expect(query(app.container, 'button[title^="Tree mode"]').hasAttribute("disabled")).toBe(true);
+			expect(app.container.querySelector('input[type="search"]')).toBeNull();
+			await typeSource(app.container, INITIAL);
+			expect(query(app.container, '.data-editor-mode-switch [aria-pressed="true"]').textContent).toBe("Split");
+			expect(app.container.querySelector('input[type="search"]')).not.toBeNull();
+		} finally {
+			await app.unmount();
+		}
+	});
+});

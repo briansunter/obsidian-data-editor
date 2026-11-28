@@ -186,3 +186,11 @@ describe("validateAgainstSchema", () => {
 		expect(diagnostics[0]?.message).toContain("Schema validation failed");
 	});
 });
+
+test("unexpected properties point to the exact child inside an array", () => {
+	const schema = { type: "array", items: { type: "object", additionalProperties: false } };
+	const validator = compileSchema("schema.json", JSON.stringify(schema))!;
+	const [extra] = validateAgainstSchema(validator, [{ "a/b": 3 }], "yaml");
+	expect(extra?.message).toBe('Unexpected property "a/b"');
+	expect(extra?.path?.segments).toEqual([{ type: "index", index: 0 }, { type: "key", key: "a/b" }]);
+});

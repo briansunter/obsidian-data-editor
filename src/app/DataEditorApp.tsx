@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DataEditorSettings, ViewMode } from "../settings";
 import type { DataFormat } from "../view/viewTypes";
+import { useTreeSearch } from "./useTreeSearch";
 import { useAutoSave } from "./useAutoSave";
 import { jsonAdapter } from "../adapters/jsonAdapter";
 import { yamlAdapter } from "../adapters/yamlAdapter";
@@ -20,13 +21,7 @@ import DiagnosticsPanel from "../components/DiagnosticsPanel";
 import EmptyDocumentPlaceholder from "../components/EmptyDocumentPlaceholder";
 import PendingRootEditor from "../components/PendingRootEditor";
 import { copyText } from "../utils/clipboard";
-import {
-	buildSchemaRegistry,
-	parseSchemaMappingsWithDiagnostics,
-} from "../schema/schemaRegistry";
-import { createDiagnostic } from "../model/diagnostics";
-import { compileSchema, validateAgainstSchema } from "../schema/ajvValidator";
-import type { ValidateFunction } from "ajv";
+import { useSchemaDiagnostics } from "./useSchemaDiagnostics";
 import type { NodeDiagnostic } from "../model/diagnostics";
 import {
 	prepareDocumentOperation,
@@ -41,15 +36,11 @@ import {
 import { nextSavedBaseline, prepareSessionUnload } from "./sessionClose";
 import {
 	allExpandedIds,
-	allExpandedIdsWithBudget,
 	defaultExpandedIds,
-	EMPTY_SEARCH,
-	findSearchMatches,
 	resolveRevealAnchor,
 	shouldGroupSourceEdit,
 	uniqueObjectKey,
 	type HistoryEditMeta,
-	type SearchResult,
 } from "./treeState";
 
 interface DataEditorAppProps {
@@ -293,24 +284,9 @@ export default function DataEditorApp({
 		setExpandedIds(defaultExpandedIds(document.value, format, settings.defaultExpandDepth));
 	}, [document, canTree, format, settings.defaultExpandDepth]);
 
-	const searchExpansion = useMemo(() => {
-		if (!adapter || !document || !canTree || searchQuery.trim() === "") return null;
-		return allExpandedIdsWithBudget(document.value, format);
-	}, [adapter, canTree, document, format, searchQuery]);
+	const search = useTreeSearch(adapter, canTree ? document : null, searchQuery);
 
-	const searchRows = useMemo<TreeNode[]>(() => {
-		if (!adapter || !document || !searchExpansion) return [];
-		return adapter.buildTree(document, searchExpansion.ids);
-	}, [adapter, document, searchExpansion]);
-
-	const search = useMemo<SearchResult>(() => {
-		if (searchRows.length === 0) return EMPTY_SEARCH;
-		const result = findSearchMatches(searchRows, searchQuery);
-		if (searchExpansion?.truncated) return { ...result, partial: true };
-		return result;
-	}, [searchRows, searchQuery, searchExpansion]);
-
-	useEffect(() => {
+	const revealSearchResults = useCallback(() => {
 		if (search.ancestors.size === 0) return;
 		setExpandedIds((prev) => {
 			let changed = false;
@@ -324,6 +300,7 @@ export default function DataEditorApp({
 			return changed ? next : prev;
 		});
 	}, [search]);
+	useEffect(revealSearchResults, [revealSearchResults]);
 
 	useEffect(() => {
 		if (search.orderedIds.length === 0) {
@@ -490,73 +467,15 @@ export default function DataEditorApp({
 		setSelectedId(node.id);
 	}, []);
 
-	const handleTreeKeyDown = useCallback(
-		(e: KeyboardEvent<HTMLDivElement>) => {
-			if (rows.length === 0) return;
-			const idx = selectedId ? rows.findIndex((r) => r.id === selectedId) : -1;
-			if (e.key === "ArrowDown") {
-				e.preventDefault();
-				const next = idx < 0 ? 0 : Math.min(rows.length - 1, idx + 1);
-				const target = rows[next];
-				if (target) {
-					setNavOrigin("select");
-					setSelectedId(target.id);
-				}
-			} else if (e.key === "ArrowUp") {
-				e.preventDefault();
-				const prev = Math.max(0, idx - 1);
-				const target = rows[prev];
-				if (target) {
-					setNavOrigin("select");
-					setSelectedId(target.id);
-				}
-			} else if (e.key === "ArrowRight") {
-				if (idx < 0) return;
-				const node = rows[idx];
-				if (!node) return;
-				if (node.expandable && node.childCount > 0 && !expandedIds.has(node.id)) {
-					e.preventDefault();
-					setExpandedIds((prev) => new Set(prev).add(node.id));
-				}
-			} else if (e.key === "ArrowLeft") {
-				if (idx < 0) return;
-				const node = rows[idx];
-				if (!node) return;
-				if (node.expandable && expandedIds.has(node.id)) {
-					e.preventDefault();
-					setExpandedIds((prev) => {
-						const next = new Set(prev);
-						next.delete(node.id);
-						return next;
-					});
-				} else if (node.parentId) {
-					e.preventDefault();
-					setSelectedId(node.parentId);
-				}
-			} else if (e.key === "Enter") {
-				if (idx < 0) return;
-				const node = rows[idx];
-				if (!node || !node.expandable || node.childCount === 0) return;
-				e.preventDefault();
-				setExpandedIds((prev) => {
-					const next = new Set(prev);
-					if (next.has(node.id)) next.delete(node.id);
-					else next.add(node.id);
-					return next;
-				});
-			}
-		},
-		[rows, selectedId, expandedIds],
-	);
-
 	const handleToggleExpand = useCallback((node: TreeNode) => {
+		handleSelect(node);
 		setExpandedIds((prev) => {
 			const next = new Set(prev);
 			if (next.has(node.id)) next.delete(node.id);
 			else next.add(node.id);
 			return next;
 		});
-	}, []);
+	}, [handleSelect]);
 
 	const handleCommitValue = useCallback(
 		(node: TreeNode, value: unknown) => dispatch({ type: "set-value", path: node.path, value: value as StructuredValue }),
@@ -619,17 +538,13 @@ export default function DataEditorApp({
 		[dispatch],
 	);
 
-	const handleSearchNext = useCallback(() => {
-		if (search.orderedIds.length === 0) return;
+	const navigateSearch = (direction: number) => {
+		const count = search.orderedIds.length;
+		if (!count) return;
+		revealSearchResults();
 		setNavOrigin("search");
-		setSearchIndex((idx) => (idx + 1) % search.orderedIds.length);
-	}, [search.orderedIds.length]);
-
-	const handleSearchPrev = useCallback(() => {
-		if (search.orderedIds.length === 0) return;
-		setNavOrigin("search");
-		setSearchIndex((idx) => (idx - 1 + search.orderedIds.length) % search.orderedIds.length);
-	}, [search.orderedIds.length]);
+		setSearchIndex((index) => (index + direction + count) % count);
+	};
 
 	const revealAnchor = resolveRevealAnchor(navOrigin, selectedId, currentMatchId);
 
@@ -676,92 +591,9 @@ export default function DataEditorApp({
 		if (activeDocIndex >= documentCount) setActiveDocIndex(0);
 	}, [activeDocIndex, documentCount]);
 
-	const [schemaValidator, setSchemaValidator] = useState<ValidateFunction | null>(null);
-	const [schemaError, setSchemaError] = useState<string | null>(null);
-	const [schemaPath, setSchemaPath] = useState<string | null>(null);
-	const [mappingDiagnostics, setMappingDiagnostics] = useState<NodeDiagnostic[]>([]);
-	// Bumped on window focus so an externally edited schema file is reloaded
-	// instead of validating indefinitely against a stale cached validator.
-	const [schemaReloadToken, setSchemaReloadToken] = useState(0);
-
-	useEffect(() => {
-		if (typeof window === "undefined" || typeof window.addEventListener !== "function") {
-			return;
-		}
-		const onFocus = () => setSchemaReloadToken((t) => t + 1);
-		window.addEventListener("focus", onFocus);
-		return () => window.removeEventListener("focus", onFocus);
-	}, []);
-
-	useEffect(() => {
-		if (!settings.schemaValidationEnabled || !loadVaultFile) {
-			setSchemaValidator(null);
-			setSchemaError(null);
-			setSchemaPath(null);
-			setMappingDiagnostics([]);
-			return;
-		}
-		const parsed = parseSchemaMappingsWithDiagnostics(settings.schemaMappingsRaw);
-		setMappingDiagnostics(
-			parsed.diagnostics.map((message) =>
-				createDiagnostic({ severity: "warning", source: "semantic", message }),
-			),
-		);
-		const registry = buildSchemaRegistry(parsed.mappings);
-		const path = registry.findSchemaPath(filePath);
-		setSchemaPath(path);
-		if (!path) {
-			setSchemaValidator(null);
-			setSchemaError(parsed.diagnostics.length > 0 ? parsed.diagnostics[0] ?? null : null);
-			return;
-		}
-		// Do not validate against the previous Mapping while the replacement
-		// schema is still loading.
-		setSchemaValidator(null);
-		setSchemaError(null);
-		let cancelled = false;
-		void (async () => {
-			try {
-				const text = await loadVaultFile(path);
-				if (cancelled) return;
-				const v = compileSchema(path, text);
-				if (!v) {
-					setSchemaValidator(null);
-					setSchemaError(
-						`Could not compile schema at ${path} (unsupported $async schema or invalid JSON)`,
-					);
-					return;
-				}
-				setSchemaValidator(() => v);
-				setSchemaError(null);
-			} catch (error) {
-				if (cancelled) return;
-				setSchemaValidator(null);
-				setSchemaError(`Failed to load schema: ${error instanceof Error ? error.message : String(error)}`);
-			}
-		})();
-		return () => {
-			cancelled = true;
-		};
-	}, [settings.schemaValidationEnabled, settings.schemaMappingsRaw, filePath, loadVaultFile, schemaReloadToken]);
-
-	useEffect(() => {
-		// Vault-event invalidation: a mapped schema edited in another pane
-		// (same window, no focus change) must still refresh the validator.
-		if (!settings.schemaValidationEnabled || !watchVaultFile || !schemaPath) return;
-		return watchVaultFile(schemaPath, () => setSchemaReloadToken((t) => t + 1));
-	}, [settings.schemaValidationEnabled, watchVaultFile, schemaPath]);
-
-	const schemaDiagnostics = useMemo<NodeDiagnostic[]>(() => {
-		if (!schemaValidator || !document || document.treeSupported === false) return [];
-		const out = validateAgainstSchema(schemaValidator, document.value, format);
-		if (schemaPath) {
-			for (const d of out) {
-				if (!d.message.includes(schemaPath)) d.message = `${d.message} (schema: ${schemaPath})`;
-			}
-		}
-		return out;
-	}, [schemaValidator, document, format, schemaPath]);
+	const { schemaDiagnostics, schemaError, mappingDiagnostics } = useSchemaDiagnostics({
+		settings, filePath, document, loadVaultFile, watchVaultFile,
+	});
 
 	const allDiagnostics = useMemo<NodeDiagnostic[]>(
 		() => [...(parseResult?.diagnostics ?? []), ...operationDiagnostics, ...mappingDiagnostics, ...schemaDiagnostics],
@@ -790,7 +622,7 @@ export default function DataEditorApp({
 		saveError !== null ||
 		schemaError !== null ||
 		allDiagnostics.some((diagnostic) => diagnostic.severity === "error");
-	const largeFileBytes = byteLengthUtf8(source);
+	const largeFileBytes = useMemo(() => byteLengthUtf8(source), [source]);
 	const largeFile = largeFileBytes > settings.largeFileWarningBytes;
 	const isEmptyDocument =
 		canTree &&
@@ -836,8 +668,9 @@ export default function DataEditorApp({
 		setPendingRootType(null);
 	}, []);
 
-	const showTree = (mode === "tree" || mode === "split") && canTree;
-	const showSource = mode === "source" || mode === "split" || !canTree;
+	const visibleMode = canTree ? mode : "source";
+	const showTree = visibleMode !== "source";
+	const showSource = visibleMode !== "tree";
 
 	return (
 		<div className="data-editor-container">
@@ -880,7 +713,7 @@ export default function DataEditorApp({
 				</div>
 			)}
 			<Toolbar
-				mode={mode}
+				mode={visibleMode}
 				canTree={canTree}
 				dirty={dirty}
 				canSave={canSave}
@@ -894,7 +727,7 @@ export default function DataEditorApp({
 				searchPartial={search.partial}
 				documentCount={documentCount}
 				activeDocIndex={activeDocIndex}
-					onActiveDocChange={(i) => {
+				onActiveDocChange={(i) => {
 					setActiveDocIndex(i);
 					setSearchIndex(0);
 					setExpandedIds(new Set([ROOT_ID]));
@@ -907,8 +740,8 @@ export default function DataEditorApp({
 					setSearchQuery(q);
 					setSearchIndex(0);
 				}}
-				onSearchNext={handleSearchNext}
-				onSearchPrev={handleSearchPrev}
+				onSearchNext={() => navigateSearch(1)}
+				onSearchPrev={() => navigateSearch(-1)}
 				onExpandAll={handleExpandAll}
 				onCollapseAll={handleCollapseAll}
 				onUndo={handleUndo}
@@ -917,9 +750,8 @@ export default function DataEditorApp({
 				onFormat={handleFormat}
 				canFormat={parseOk && document !== null && document.treeSupported !== false}
 			/>
-			<div className={`data-editor-body data-editor-body-${mode}`}>
-				{/* Keep both panes mounted (hidden via CSS) so CodeMirror history
-				    survives mode switches instead of being destroyed on unmount. */}
+			<div className={`data-editor-body data-editor-body-${visibleMode}`}>
+				{/* Keep the source editor mounted to preserve its selection and scroll position. */}
 				<div className="data-editor-tree-wrapper" hidden={!(showTree && !isEmptyDocument)}>
 					{canTree && !isEmptyDocument && (
 						<TreePane
@@ -944,7 +776,6 @@ export default function DataEditorApp({
 							onMoveDown={handleMoveDown}
 							onCopyPath={handleCopyPath}
 							onConvertType={handleConvertType}
-							onKeyDown={handleTreeKeyDown}
 						/>
 					)}
 				</div>
@@ -976,7 +807,7 @@ export default function DataEditorApp({
 					/>
 				</div>
 			</div>
-				<DiagnosticsPanel
+			<DiagnosticsPanel
 				diagnostics={allDiagnostics}
 				onSelect={(d) => {
 					if (d.location) {
@@ -999,6 +830,7 @@ export default function DataEditorApp({
 						for (const a of ancestors) next.add(a);
 						return next;
 					});
+					setNavOrigin("select");
 					setSelectedId(id);
 				}}
 			/>
@@ -1009,8 +841,8 @@ export default function DataEditorApp({
 					{largeFile && ` · large file (${Math.round(largeFileBytes / 1024)}KB)`}
 				</span>
 				<span className="data-editor-status-meta">
-					{selectedId && <span>{selectedIdToLabel(selectedId, rows)}</span>}
-					{` · ${source.length} chars`}
+					{showTree && selectedId && <span className="data-editor-selected-path">{selectedIdToLabel(selectedId, rows)}</span>}
+					<span>{source.length.toLocaleString()} chars</span>
 				</span>
 			</div>
 		</div>

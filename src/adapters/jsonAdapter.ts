@@ -7,7 +7,7 @@ import type {
 	SerializeResult,
 } from "./DataDocumentAdapter";
 import type { TreeNode } from "../model/tree";
-import { buildTreeRows, classifyValue } from "../model/tree";
+import { buildTreeRows, classifyValue, type TreeExpansion } from "../model/tree";
 import {
 	pathLast,
 	pathParent,
@@ -473,8 +473,8 @@ export const jsonAdapter: DataDocumentAdapter = {
 		return { text };
 	},
 
-	buildTree(document: ParsedDocument, expanded: Set<string>): TreeNode[] {
-		return buildTreeRows(document.value, "json", expanded);
+	buildTree(document: ParsedDocument, expanded: TreeExpansion, maxRows = Infinity): TreeNode[] {
+		return buildTreeRows(document.value, "json", expanded, maxRows);
 	},
 
 	getValue(document: ParsedDocument, path: DataPath): unknown {

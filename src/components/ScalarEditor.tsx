@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type Ref } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent, type Ref } from "react";
 import type { ValueType } from "../model/tree";
 import { parseLosslessNumber } from "../model/numericFidelity";
 
@@ -14,6 +14,7 @@ export default function ScalarEditor({ valueType, value, onCommit, onCancel }: S
 	const [draft, setDraft] = useState(() => formatInitial(value, valueType));
 	const [error, setError] = useState<string | null>(null);
 	const composingRef = useRef(false);
+	const errorId = useId();
 
 	useEffect(() => {
 		const el = inputRef.current;
@@ -23,47 +24,33 @@ export default function ScalarEditor({ valueType, value, onCommit, onCancel }: S
 	}, []);
 
 	function commit() {
+		let next: unknown = draft;
 		if (valueType === "number") {
 			try {
-				const n = parseLosslessNumber(draft);
-				setError(null);
-				onCommit(n);
+				next = parseLosslessNumber(draft);
 			} catch (error) {
 				setError(error instanceof Error ? error.message : String(error));
+				return;
 			}
-			return;
+		} else if (valueType === "boolean") {
+			next = draft === "true";
+		} else if (valueType === "null") {
+			next = inferScalarFromInput(draft);
 		}
-		if (valueType === "boolean") {
-			const s = draft.trim().toLowerCase();
-			if (s === "true") onCommit(true);
-			else if (s === "false") onCommit(false);
-			else setError(`"${draft}" is not "true" or "false"`);
-			return;
-		}
-		if (valueType === "null") {
-			onCommit(inferScalarFromInput(draft));
-			return;
-		}
-		setError(null);
-		onCommit(draft);
+		// Visiting an existing value must preserve its original source spelling.
+		if (Object.is(next, value)) onCancel();
+		else onCommit(next);
 	}
 
 	function handleKeyDown(e: KeyboardEvent) {
 		e.stopPropagation();
-		// Do not hijack Enter while an IME is composing (e.g. CJK input):
-		// that Enter finalizes composition, it must not commit the field.
-		if (composingRef.current && e.key === "Enter") return;
-		if ((e.nativeEvent as unknown as { isComposing?: boolean }).isComposing) return;
-		if (e.key === "Enter" && !(e.target instanceof HTMLTextAreaElement && !e.metaKey && !e.ctrlKey)) {
-			e.preventDefault();
-			commit();
-		} else if (e.key === "Enter" && e.target instanceof HTMLTextAreaElement && (e.metaKey || e.ctrlKey)) {
-			e.preventDefault();
-			commit();
-		}
+		if (composingRef.current || e.nativeEvent.isComposing) return;
 		if (e.key === "Escape") {
 			e.preventDefault();
 			onCancel();
+		} else if (e.key === "Enter" && (e.currentTarget.tagName !== "TEXTAREA" || e.metaKey || e.ctrlKey)) {
+			e.preventDefault();
+			commit();
 		}
 	}
 
@@ -85,12 +72,7 @@ export default function ScalarEditor({ valueType, value, onCommit, onCancel }: S
 				onClick={(e) => e.stopPropagation()}
 				onChange={(e) => setDraft(e.target.value)}
 				onBlur={commit}
-				onKeyDown={(e) => {
-					e.stopPropagation();
-					if (composingRef.current) return;
-					if (e.key === "Enter") commit();
-					if (e.key === "Escape") onCancel();
-				}}
+				onKeyDown={handleKeyDown}
 				autoFocus
 			>
 				<option value="true">true</option>
@@ -109,7 +91,7 @@ export default function ScalarEditor({ valueType, value, onCommit, onCancel }: S
 	// value through one can silently delete line breaks. Use a textarea that
 	// preserves semantic newline content.
 	const multiline =
-		valueType === "string" && (draft.includes("\n") || (typeof value === "string" && value.includes("\n")));
+		valueType === "string" && (/[\r\n]/.test(draft) || (typeof value === "string" && /[\r\n]/.test(value)));
 
 	if (multiline) {
 		return (
@@ -131,7 +113,7 @@ export default function ScalarEditor({ valueType, value, onCommit, onCancel }: S
 					{...compositionProps}
 				/>
 				{error && (
-					<span className="data-editor-scalar-error" role="alert">
+					<span id={errorId} className="data-editor-scalar-error" role="alert">
 						{error}
 					</span>
 				)}
@@ -146,6 +128,7 @@ export default function ScalarEditor({ valueType, value, onCommit, onCancel }: S
 				className="data-editor-scalar-input"
 				type="text"
 				aria-label={`Edit ${valueType} value`}
+				aria-describedby={error ? errorId : undefined}
 				aria-invalid={error ? true : undefined}
 				placeholder={placeholder}
 				value={draft}
@@ -159,7 +142,7 @@ export default function ScalarEditor({ valueType, value, onCommit, onCancel }: S
 				{...compositionProps}
 			/>
 			{error && (
-				<span className="data-editor-scalar-error" role="alert">
+				<span id={errorId} className="data-editor-scalar-error" role="alert">
 					{error}
 				</span>
 			)}
@@ -169,6 +152,7 @@ export default function ScalarEditor({ valueType, value, onCommit, onCancel }: S
 
 function formatInitial(value: unknown, valueType: ValueType): string {
 	if (valueType === "string") return typeof value === "string" ? value : "";
+	if (valueType === "number" && Object.is(value, -0)) return "-0";
 	if (valueType === "number") return typeof value === "number" ? String(value) : "0";
 	if (valueType === "boolean") return value ? "true" : "false";
 	return "";

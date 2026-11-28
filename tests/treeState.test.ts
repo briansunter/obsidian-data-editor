@@ -8,6 +8,8 @@ import {
 	SOURCE_EDIT_GROUP_MS,
 	uniqueObjectKey,
 } from "../src/app/treeState";
+import { jsonAdapter } from "../src/adapters/jsonAdapter";
+import { yamlAdapter } from "../src/adapters/yamlAdapter";
 import { ROOT_ID } from "../src/model/path";
 import type { TreeNode } from "../src/model/tree";
 
@@ -99,3 +101,15 @@ describe("tree session state", () => {
 		});
 	});
 });
+
+for (const adapter of [jsonAdapter, yamlAdapter]) {
+	test(`${adapter.format} stops a search projection at the row limit`, () => {
+		const parsed = adapter.parse('{"items":[1,2,3,4],"other":false}');
+		const document = parsed.document!;
+		const rows = adapter.buildTree(document, () => true, 4);
+		expect(rows.map((row) => row.id)).toEqual(["$", "$/k:items", "$/k:items/i:0", "$/k:items/i:1"]);
+		expect(adapter.buildTree(document, () => true, 0)).toHaveLength(0);
+		expect(adapter.buildTree(document, (row) => row.depth < 1).map((row) => row.id))
+			.toEqual(["$", "$/k:items", "$/k:other"]);
+	});
+}

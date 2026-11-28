@@ -24,8 +24,8 @@ import type {
 	SerializeOptions,
 	SerializeResult,
 } from "./DataDocumentAdapter";
-import type { TreeNode, NodeMetadata, ValueType, DataNodeKind } from "../model/tree";
-import { classifyValue, searchTextFor, valuePreview as scalarPreview } from "../model/tree";
+import type { TreeExpansion, TreeNode, NodeMetadata, ValueType, DataNodeKind } from "../model/tree";
+import { classifyValue, visitChildren, searchTextFor, valuePreview as scalarPreview } from "../model/tree";
 import {
 	pathAppend,
 	pathEquals,
@@ -326,11 +326,11 @@ export const yamlAdapter: DataDocumentAdapter = {
 		return { text };
 	},
 
-	buildTree(document: ParsedDocument, expanded: Set<string>): TreeNode[] {
+	buildTree(document: ParsedDocument, expanded: TreeExpansion, maxRows = Infinity): TreeNode[] {
 		const state = getState(document);
 		const doc = activeDocument(state);
 		if (!doc || document.treeSupported === false) return [];
-		return buildYamlTree(doc.contents, expanded);
+		return buildYamlTree(doc.contents, expanded, maxRows);
 	},
 
 	getValue(document: ParsedDocument, path: DataPath): unknown {
@@ -405,9 +405,9 @@ export const yamlAdapter: DataDocumentAdapter = {
 	},
 };
 
-function buildYamlTree(root: Node | null, expanded: Set<string>): TreeNode[] {
+function buildYamlTree(root: Node | null, expanded: TreeExpansion, maxRows: number): TreeNode[] {
 	const rows: TreeNode[] = [];
-	walkNode(root, pathRoot("yaml"), null, 0, null, null, undefined, expanded, rows);
+	if (maxRows > 0) walkNode(root, pathRoot("yaml"), null, 0, null, null, undefined, expanded, rows, maxRows);
 	return rows;
 }
 
@@ -496,14 +496,15 @@ function walkNode(
 	key: string | null,
 	index: number | null,
 	pair: Pair | undefined,
-	expanded: Set<string>,
+	expanded: TreeExpansion,
 	out: TreeNode[],
+	maxRows: number,
 ): void {
 	const id = pathToCanonicalId(path);
 	const { kind, valueType } = classifyYamlNode(node);
 	const cc = childCountOfYamlNode(node);
 	const expandable = kind === "object" || kind === "array";
-	out.push({
+	const row: TreeNode = {
 		id,
 		path,
 		parentId,
@@ -517,11 +518,12 @@ function walkNode(
 		childCount: cc,
 		expandable,
 		metadata: nodeMetadata(node, pair),
-	});
-	if (!expandable || cc === 0) return;
-	if (!expanded.has(id)) return;
+	};
+	out.push(row);
+	if (out.length >= maxRows || !visitChildren(row, expanded)) return;
 	if (node && isMap(node)) {
 		for (const item of node.items) {
+			if (out.length >= maxRows) break;
 			const k = stringifyPairKey(item);
 			walkNode(
 				item.value as Node | null | undefined,
@@ -533,12 +535,13 @@ function walkNode(
 				item,
 				expanded,
 				out,
+				maxRows,
 			);
 		}
 	} else if (node && isSeq(node)) {
-		node.items.forEach((child, i) => {
+		for (let i = 0; i < node.items.length && out.length < maxRows; i++) {
 			walkNode(
-				child as Node | null | undefined,
+				node.items[i] as Node | null | undefined,
 				pathAppend(path, { type: "index", index: i }),
 				id,
 				depth + 1,
@@ -547,8 +550,9 @@ function walkNode(
 				undefined,
 				expanded,
 				out,
+				maxRows,
 			);
-		});
+		}
 	}
 }
 

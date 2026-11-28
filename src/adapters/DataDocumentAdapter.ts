@@ -1,6 +1,6 @@
 import type { DataFormat } from "../view/viewTypes";
 import type { DataPath } from "../model/path";
-import type { TreeNode } from "../model/tree";
+import type { TreeExpansion, TreeNode } from "../model/tree";
 import type { DataOperation } from "../model/operations";
 import type { NodeDiagnostic } from "../model/diagnostics";
 
@@ -45,7 +45,7 @@ export interface DataDocumentAdapter {
 	/** Select one logical Document from a parsed file without mutating the input. */
 	selectDocument(document: ParsedDocument, index: number): ParsedDocument;
 	serialize(document: ParsedDocument, options: SerializeOptions): SerializeResult;
-	buildTree(document: ParsedDocument, expanded: Set<string>): TreeNode[];
+	buildTree(document: ParsedDocument, expanded: TreeExpansion, maxRows?: number): TreeNode[];
 	getValue(document: ParsedDocument, path: DataPath): unknown;
 	/**
 	 * Return an updated Document while leaving the input unchanged. This makes a

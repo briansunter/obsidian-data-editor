@@ -8,7 +8,7 @@ Requires Obsidian 1.1.0 or newer. Saves use Obsidian's atomic file-processing AP
 
 YAML files keep their comments, anchors, aliases, tags, and multi-document structure across edits whenever the operation supports preservation. Schema validation can be enabled per file glob from the settings tab; schemas are loaded from inside the vault. No network requests are made.
 
-![Data Editor split mode showing a JSON schema in tree view alongside the source editor](docs/screenshots/tree-source-split.png)
+![A YAML reading list in split mode, with a book title selected in the tree and its source visible alongside it](docs/screenshots/tree-source-split.png)
 
 ## Features
 
@@ -19,8 +19,9 @@ YAML files keep their comments, anchors, aliases, tags, and multi-document struc
 - Add property / add item (insert-before / insert-after exist at the adapter level but are not yet exposed in the UI)
 - Delete, duplicate, move up/down within a parent
 - Type conversion (string ↔ number ↔ boolean ↔ null ↔ object ↔ array) with a confirm prompt for lossy YAML changes
-- Keyboard navigation with ARIA tree semantics; explicit **Edit key** and **Edit value** actions work with keyboard, pointer, and touch
-- Search keys, values, and paths with auto-expansion of ancestors
+- Use the arrow keys to browse, expand, and collapse rows. **Home** and **End** jump to the first and last visible rows. Large trees also have **Previous rows** and **Next rows** controls.
+- Select a row to show its editing actions. Select its type to convert the value.
+- Search keys, values, and paths. **Enter** and **Shift+Enter** move between matches, and **Escape** clears the search.
 - Copy node path as JSON Pointer
 - Undo / redo across tree edits
 - Empty-document landing card with one-click "Object / Array / String / Number / true / false / null" root creation
@@ -33,7 +34,7 @@ YAML files keep their comments, anchors, aliases, tags, and multi-document struc
 
 ### Source / split mode
 - CodeMirror 6 source editor with JSON / YAML syntax highlighting, bracket matching, fold gutters, and line numbers
-- Split mode shows the tree and source side by side
+- Split mode shows the tree and source side by side, or stacks them when the Obsidian pane is narrow
 
 ### Validation
 - JSON Schema validation via AJV (draft-07 by default)

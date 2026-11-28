@@ -97,6 +97,9 @@ export function validateAgainstSchema(
 
 function errorToDiagnostic(e: ErrorObject, data: unknown, format: DataFormat): NodeDiagnostic {
 	const path = jsonPointerToPath(e.instancePath, data, format);
+	if (e.keyword === "additionalProperties" && typeof e.params.additionalProperty === "string") {
+		path.segments.push({ type: "key", key: e.params.additionalProperty });
+	}
 	const detail = formatErrorDetail(e);
 	return createDiagnostic({
 		severity: "error",
@@ -111,8 +114,11 @@ function formatErrorDetail(e: ErrorObject): string {
 	if (e.keyword === "enum" && Array.isArray(e.params?.allowedValues)) {
 		return `${base}: ${(e.params.allowedValues as unknown[]).map((v) => JSON.stringify(v)).join(", ")}`;
 	}
-	if (e.keyword === "required" && e.params?.missingProperty) {
+	if (e.keyword === "required" && typeof e.params.missingProperty === "string") {
 		return `Missing required property "${String(e.params.missingProperty)}"`;
+	}
+	if (e.keyword === "additionalProperties" && typeof e.params.additionalProperty === "string") {
+		return `Unexpected property ${JSON.stringify(e.params.additionalProperty)}`;
 	}
 	if (e.keyword === "type" && e.params?.type) {
 		return `Expected ${String(e.params.type)}`;
@@ -120,7 +126,7 @@ function formatErrorDetail(e: ErrorObject): string {
 	return base;
 }
 
-function jsonPointerToPath(pointer: string, data: unknown, format: DataFormat): DataPath | undefined {
+function jsonPointerToPath(pointer: string, data: unknown, format: DataFormat): DataPath {
 	if (pointer === "") return { format, segments: [] };
 	const tokens = pointer.split("/").slice(1).map(decodeJsonPointerToken);
 	let currentValue = data;

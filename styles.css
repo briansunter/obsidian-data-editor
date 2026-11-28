@@ -9,7 +9,9 @@ Data Editor plugin styles
 }
 
 .data-editor-container {
+	container: data-editor / inline-size;
 	height: 100%;
+	overflow: auto;
 	display: flex;
 	flex-direction: column;
 }
@@ -212,7 +214,7 @@ Data Editor plugin styles
 	cursor: default;
 }
 
-.data-editor-toolbar button > svg {
+.data-editor-toolbar button svg {
 	width: 14px;
 	height: 14px;
 	flex: 0 0 auto;
@@ -377,6 +379,7 @@ Data Editor plugin styles
 }
 
 .data-editor-tree-wrapper {
+	container: data-tree / inline-size;
 	flex: 1;
 	min-height: 0;
 	overflow: auto;
@@ -397,7 +400,7 @@ Data Editor plugin styles
 	display: flex;
 	align-items: center;
 	gap: 8px;
-	padding: 4px 10px 4px 0;
+	padding: 4px 10px 4px var(--data-editor-indent);
 	min-height: 28px;
 	cursor: pointer;
 	border-bottom: 1px solid transparent;
@@ -492,24 +495,22 @@ Data Editor plugin styles
 
 /* ───────── Type chip — calm, type-aware tint ───────── */
 
-.data-editor-type {
-	font-size: 9px;
+.data-editor-row select.data-editor-type {
+	appearance: auto;
+	width: auto;
+	height: auto;
+	border: 1px solid var(--background-modifier-border);
+	box-shadow: none;
+	font-size: 10px;
 	font-weight: 700;
 	letter-spacing: 0.06em;
 	text-transform: uppercase;
-	color: var(--text-muted);
 	padding: 2px 7px;
 	border-radius: 999px;
-	background: var(--background-modifier-border);
+	padding-inline-end: 4px;
 	white-space: nowrap;
-	opacity: 0.72;
 	transition: opacity 80ms ease;
 	font-family: var(--font-interface, var(--font-text));
-}
-
-.data-editor-row:hover .data-editor-type,
-.data-editor-row-selected .data-editor-type {
-	opacity: 1;
 }
 
 .data-editor-type-string  { color: var(--color-green,  #2ecc71); background: rgba(46, 204, 113, 0.14); }
@@ -637,46 +638,9 @@ Data Editor plugin styles
 	border-color: var(--background-modifier-border);
 }
 
-.data-editor-row-actions button > svg {
+.data-editor-row-actions button svg {
 	width: 14px;
 	height: 14px;
-}
-
-/* Floating convert-type menu */
-.data-editor-convert-menu {
-	position: absolute;
-	top: 100%;
-	right: 0;
-	margin-top: 4px;
-	display: inline-flex;
-	flex-direction: column;
-	gap: 1px;
-	background: var(--background-primary);
-	border: 1px solid var(--background-modifier-border);
-	border-radius: 6px;
-	box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
-	padding: 4px;
-	z-index: 5;
-	min-width: 110px;
-}
-
-.data-editor-convert-menu button {
-	width: 100%;
-	height: auto;
-	border: 0;
-	border-radius: 4px;
-	padding: 5px 10px;
-	background: transparent;
-	color: var(--text-normal);
-	font-size: 12px;
-	text-align: left;
-	cursor: pointer;
-	font-family: var(--font-monospace);
-	text-transform: lowercase;
-}
-
-.data-editor-convert-menu button:hover {
-	background: var(--background-modifier-hover);
 }
 
 /* ───────── Status bar ───────── */
@@ -694,6 +658,11 @@ Data Editor plugin styles
 }
 
 .data-editor-status-meta {
+	display: flex;
+	justify-content: flex-end;
+	gap: 12px;
+	min-width: 0;
+	white-space: nowrap;
 	font-family: var(--font-monospace);
 }
 
@@ -804,8 +773,12 @@ Data Editor plugin styles
 }
 
 .data-editor-diagnostic {
+	width: 100%;
+	height: auto;
+	white-space: normal;
+	overflow-wrap: anywhere;
 	display: grid;
-	grid-template-columns: 70px 200px 1fr;
+	grid-template-columns: 64px minmax(0, 22%) minmax(0, 1fr);
 	gap: 8px;
 	align-items: center;
 	border: 0;
@@ -839,19 +812,56 @@ Data Editor plugin styles
 	font-family: var(--font-monospace);
 }
 
+.data-editor-row-budget,
+.data-editor-recovery-banner {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 8px;
+	padding: 6px 12px;
+	background: var(--background-secondary);
+	border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.data-editor-row-budget {
+	position: sticky;
+	top: 0;
+	z-index: 1;
+	justify-content: space-between;
+	font-size: var(--font-ui-small);
+	font-variant-numeric: tabular-nums;
+}
+
+.data-editor-row-budget + .data-editor-tree .data-editor-row { scroll-margin-top: 3em; }
+.data-editor-recovery-banner { border-inline-start: 3px solid var(--text-warning); }
+.data-editor-recovery-banner > span { flex: 1 1 18em; }
+.data-editor-scalar-error { display: block; white-space: normal; color: var(--text-error); }
+.data-editor-selected-path { overflow: hidden; text-overflow: ellipsis; }
+.data-editor-toolbar button span[aria-hidden],
+.data-editor-row button span[aria-hidden] { display: inline-flex; }
+
+/* Keep values readable when the action buttons need a line of their own. */
+@container data-tree (max-width: 560px) {
+	.data-editor-row { flex-wrap: wrap; row-gap: 2px; }
+	.data-editor-row-actions { flex: 1 1 100%; flex-wrap: wrap; justify-content: flex-end; }
+	.data-editor-row:hover:not(.data-editor-row-selected):not(:focus-within) .data-editor-row-actions { display: none; }
+	.data-editor-key { min-width: 0; max-width: 38%; }
+	.data-editor-key > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+}
+
 /* ───────────────────────── Narrow layouts ───────────────────────── */
 
-@media (max-width: 600px) {
+@container data-editor (max-width: 640px) {
 	.data-editor-toolbar {
 		align-items: stretch;
 		gap: 8px;
 		padding: 8px;
 	}
 
-	.data-editor-toolbar-left,
-	.data-editor-toolbar-actions {
-		width: 100%;
-	}
+	.data-editor-toolbar-left { flex: 1 1 auto; }
+	.data-editor-toolbar-actions { gap: 2px; }
+	.data-editor-toolbar-actions .data-editor-button-label { display: none; }
+	.data-editor-toolbar-actions button { min-width: 34px; padding-inline: 6px; }
 
 	.data-editor-toolbar-left,
 	.data-editor-toolbar-status,
@@ -861,7 +871,7 @@ Data Editor plugin styles
 
 	.data-editor-toolbar-search {
 		order: 3;
-		width: 100%;
+		flex: 1 0 100%;
 		min-width: 0;
 		max-width: none;
 	}
@@ -871,6 +881,7 @@ Data Editor plugin styles
 	}
 
 	.data-editor-body-split {
+		min-height: 200px;
 		flex-direction: column;
 	}
 
@@ -881,7 +892,7 @@ Data Editor plugin styles
 
 	.data-editor-body-split .data-editor-tree-wrapper,
 	.data-editor-body-split .data-editor-source-wrapper {
-		min-height: 180px;
+		min-height: 0;
 	}
 
 	.data-editor-toolbar button,

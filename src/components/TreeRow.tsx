@@ -1,27 +1,16 @@
 import {
-	useEffect,
-	useRef,
 	useState,
 	type CSSProperties,
-	type KeyboardEvent as ReactKeyboardEvent,
 	type MouseEvent as ReactMouseEvent,
 } from "react";
-import { setIcon } from "obsidian";
+import { Icon } from "./Icon";
 import type { TreeNode } from "../model/tree";
 import type { StructuredValueType } from "../model/operations";
 import type { NodeDiagnostic } from "../model/diagnostics";
 import ScalarEditor from "./ScalarEditor";
 
-export interface TreeRowAction {
-	id: string;
-	label: string;
-	onSelect: () => void;
-	disabled?: boolean;
-}
-
 interface TreeRowProps {
 	domId: string;
-	menuIdPrefix: string;
 	node: TreeNode;
 	getCurrentValue: () => unknown;
 	selected: boolean;
@@ -50,84 +39,21 @@ interface IconButtonProps {
 	icon: string;
 	title: string;
 	onClick: (e: ReactMouseEvent) => void;
-	disabled?: boolean;
-	className?: string;
-	variant?: "default" | "danger";
-	active?: boolean;
-	ariaHasPopup?: "menu";
-	ariaExpanded?: boolean;
-	ariaControls?: string;
+	variant?: "danger";
 }
 
-function IconButton({
-	icon,
-	title,
-	onClick,
-	disabled,
-	className,
-	variant,
-	active,
-	ariaHasPopup,
-	ariaExpanded,
-	ariaControls,
-}: IconButtonProps) {
-	const ref = useRef<HTMLButtonElement | null>(null);
-	useEffect(() => {
-		const el = ref.current;
-		if (!el) return;
-		el.innerHTML = "";
-		setIcon(el, icon);
-	}, [icon]);
-	const cls = [className, variant === "danger" ? "is-danger" : null, active ? "is-active" : null]
-		.filter(Boolean)
-		.join(" ");
+function IconButton({ icon, title, onClick, variant }: IconButtonProps) {
 	return (
-		<button
-			ref={ref}
-			type="button"
-			title={title}
-			aria-label={title}
-			onClick={onClick}
-			disabled={disabled}
-			className={cls || undefined}
-			aria-haspopup={ariaHasPopup}
-			aria-expanded={ariaExpanded}
-			aria-controls={ariaControls}
-		/>
-	);
-}
-
-interface IconSpanProps {
-	icon: string;
-	className?: string;
-	title?: string;
-	label?: string;
-}
-
-function IconSpan({ icon, className, title, label }: IconSpanProps) {
-	const ref = useRef<HTMLSpanElement | null>(null);
-	useEffect(() => {
-		const el = ref.current;
-		if (!el) return;
-		el.innerHTML = "";
-		setIcon(el as unknown as HTMLElement, icon);
-	}, [icon]);
-	return (
-		<span
-			ref={ref}
-			className={className}
-			title={title}
-			role={label ? "img" : undefined}
-			aria-label={label}
-			aria-hidden={label ? undefined : true}
-		/>
+		<button type="button" title={title} aria-label={title} onClick={onClick}
+			className={variant === "danger" ? "is-danger" : undefined}>
+			<Icon name={icon} />
+		</button>
 	);
 }
 
 export default function TreeRow(props: TreeRowProps) {
 	const {
 		domId,
-		menuIdPrefix,
 		node,
 		getCurrentValue,
 		selected,
@@ -153,9 +79,8 @@ export default function TreeRow(props: TreeRowProps) {
 	const [editingValue, setEditingValue] = useState(false);
 	const [editingKey, setEditingKey] = useState(false);
 	const [keyDraft, setKeyDraft] = useState(node.key ?? "");
-	const [showConvert, setShowConvert] = useState(false);
 
-	const indent = node.depth * 16 + 4;
+	const indent = `min(${node.depth * 16 + 4}px, 25%)`;
 	const editable = node.kind === "scalar";
 	const isScalarValueType =
 		node.valueType === "string" ||
@@ -175,7 +100,6 @@ export default function TreeRow(props: TreeRowProps) {
 	const diagnosticLabel = diagnostics
 		.map((diagnostic) => `${diagnostic.severity}: ${diagnostic.message}`)
 		.join(". ");
-	const convertMenuId = `data-editor-convert-menu-${menuIdPrefix}-${node.id}`;
 	const className = [
 		"data-editor-row",
 		selected && "data-editor-row-selected",
@@ -189,9 +113,7 @@ export default function TreeRow(props: TreeRowProps) {
 
 	const ariaExpanded = node.expandable && node.childCount > 0 ? expanded : undefined;
 	const rowStyle: CSSProperties = {
-		paddingLeft: indent,
-		// CSS variable consumed by .data-editor-row::before for indentation guides
-		["--data-editor-indent" as keyof CSSProperties as string]: `${indent}px`,
+		"--data-editor-indent": indent,
 	} as CSSProperties;
 
 	return (
@@ -252,7 +174,7 @@ export default function TreeRow(props: TreeRowProps) {
 							setEditingKey(true);
 						}}
 					>
-						{node.key}
+						{node.key || '""'}
 					</span>
 				) : node.index !== null ? (
 					<span className="data-editor-index">{node.index}</span>
@@ -261,11 +183,21 @@ export default function TreeRow(props: TreeRowProps) {
 				)}
 			</span>
 
-			<span className={`data-editor-type data-editor-type-${node.valueType}`}>{node.valueType}</span>
+			<select
+				className={`data-editor-type data-editor-type-${node.valueType}`}
+				aria-label="Convert type"
+				title="Convert type"
+				tabIndex={selected ? 0 : -1}
+				value={node.valueType}
+				onClick={(event) => event.stopPropagation()}
+				onChange={(event) => onConvertType(event.target.value as StructuredValueType)}
+			>
+				{CONVERT_TYPES.map((type) => <option key={type} value={type}>{type}</option>)}
+			</select>
 
 			{diagnostics.length > 0 && (
-				<IconSpan
-					icon={diagnosticIcon}
+				<Icon
+					name={diagnosticIcon}
 					className={`data-editor-diagnostic-marker data-editor-diagnostic-marker-${diagnosticSeverity}`}
 					label={diagnosticLabel}
 				/>
@@ -301,9 +233,9 @@ export default function TreeRow(props: TreeRowProps) {
 
 			<span className={`data-editor-value${isScalarValueType ? ` data-editor-value-${node.valueType}` : ""}`}>
 				{editingValue && editable ? (
-						<ScalarEditor
-							valueType={node.valueType}
-							value={getCurrentValue()}
+					<ScalarEditor
+						valueType={node.valueType}
+						value={getCurrentValue()}
 						onCommit={(next) => {
 							setEditingValue(false);
 							onCommitValue(next);
@@ -327,57 +259,22 @@ export default function TreeRow(props: TreeRowProps) {
 			<span
 				className="data-editor-row-actions"
 				onClick={(e) => e.stopPropagation()}
-				onKeyDown={(e: ReactKeyboardEvent<HTMLSpanElement>) => {
-					// Tree navigation is owned by the row wrapper. Controls inside a row
-					// must retain their normal keyboard behavior instead.
-					e.stopPropagation();
-					if (e.key === "Escape" && showConvert) {
-						e.preventDefault();
-						setShowConvert(false);
-					}
-				}}
 			>
-					{node.expandable && (
-						<IconButton icon="plus" title="Add child" onClick={onAddChild} />
-					)}
-					{node.key !== null && (
-						<IconButton
-							icon="pencil"
-							title="Edit key"
-							onClick={() => {
-								setKeyDraft(node.key ?? "");
-								setEditingKey(true);
-							}}
-						/>
-					)}
-					{editable && (
-						<IconButton icon="pencil-line" title="Edit value" onClick={() => setEditingValue(true)} />
-					)}
-				<IconButton
-					icon="repeat-2"
-					title="Convert type"
-					active={showConvert}
-					ariaHasPopup="menu"
-					ariaExpanded={showConvert}
-					ariaControls={showConvert ? convertMenuId : undefined}
-					onClick={() => setShowConvert((v) => !v)}
-				/>
-				{showConvert && (
-					<span id={convertMenuId} className="data-editor-convert-menu" role="menu" aria-label="Convert type">
-						{CONVERT_TYPES.map((t) => (
-							<button
-								key={t}
-								type="button"
-								role="menuitem"
-								onClick={() => {
-									setShowConvert(false);
-									onConvertType(t);
-								}}
-							>
-								{t}
-							</button>
-						))}
-					</span>
+				{node.expandable && (
+					<IconButton icon="plus" title="Add child" onClick={onAddChild} />
+				)}
+				{node.key !== null && (
+					<IconButton
+						icon="pencil"
+						title="Edit key"
+						onClick={() => {
+							setKeyDraft(node.key ?? "");
+							setEditingKey(true);
+						}}
+					/>
+				)}
+				{editable && (
+					<IconButton icon="pencil-line" title="Edit value" onClick={() => setEditingValue(true)} />
 				)}
 				{node.depth > 0 && (
 					<>
@@ -400,22 +297,16 @@ interface DisclosureButtonProps {
 }
 
 function DisclosureButton({ expandable, expanded, onToggle }: DisclosureButtonProps) {
-	const ref = useRef<HTMLButtonElement | null>(null);
-	useEffect(() => {
-		const el = ref.current;
-		if (!el) return;
-		el.innerHTML = "";
-		if (expandable) setIcon(el, expanded ? "chevron-down" : "chevron-right");
-	}, [expandable, expanded]);
 	return (
 		<button
-			ref={ref}
 			type="button"
 			className="data-editor-disclosure"
 			disabled={!expandable}
 			onClick={onToggle}
 			aria-label={expanded ? "Collapse" : "Expand"}
 			tabIndex={-1}
-		/>
+		>
+			{expandable && <Icon name={expanded ? "chevron-down" : "chevron-right"} />}
+		</button>
 	);
 }
