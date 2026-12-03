@@ -4,6 +4,8 @@ Open a JSON or YAML file as an editable tree. Expand a long list, find a value b
 
 [Watch the narrated walkthrough (34 seconds)](https://raw.githubusercontent.com/briansunter/obsidian-data-editor/master/docs/walkthrough.mp4)
 
+[Read the revised narration script](./docs/narration-script.md)
+
 ![A coffee recipe in split view, with its editable YAML tree and source side by side](./docs/screenshots/tree-source-split.png)
 
 ## Try it
