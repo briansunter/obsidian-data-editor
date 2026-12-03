@@ -1,6 +1,6 @@
 {
 	"name": "obsidian-data-editor",
-	"version": "1.0.1",
+	"version": "1.0.2",
 	"description": "Edit JSON and YAML files in a visual tree editor.",
 	"main": "main.js",
 	"type": "module",
