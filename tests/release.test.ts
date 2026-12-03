@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
 	updateVersionDocuments,
 	validateTargetVersion,
@@ -44,6 +44,28 @@ describe("version bump", () => {
 	test("rejects an invalid target version", () => {
 		expect(() => validateTargetVersion("release-next")).toThrow("Invalid target version");
 		expect(() => validateTargetVersion(" 1.1.0")).toThrow("Invalid target version");
+	});
+
+	test("a malformed minimum app version fails before either version file is written", () => {
+		const root = mkdtempSync(join(tmpdir(), "data-editor-version-bump-"));
+		const manifest = join(root, "manifest.json");
+		const versions = join(root, "versions.json");
+		const beforeManifest = '{"version":"1.0.0","minAppVersion":"1.13"}';
+		const beforeVersions = '{"1.0.0":"0.15.0"}';
+		try {
+			writeFileSync(manifest, beforeManifest);
+			writeFileSync(versions, beforeVersions);
+			const result = Bun.spawnSync([process.execPath, resolve(import.meta.dir, "../version-bump.mjs")], {
+				cwd: root,
+				env: { ...process.env, npm_package_version: "1.1.0" },
+			});
+			expect(result.exitCode).toBe(1);
+			expect(result.stderr.toString()).toContain("minAppVersion");
+			expect(readFileSync(manifest, "utf8")).toBe(beforeManifest);
+			expect(readFileSync(versions, "utf8")).toBe(beforeVersions);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
 	});
 });
 

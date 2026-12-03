@@ -61,8 +61,8 @@ export function updateVersionDocuments(manifestInput, versionsInput, targetVersi
 	}
 	const manifest = /** @type {JsonObject} */ (manifestInput);
 	const versions = /** @type {JsonObject} */ (versionsInput);
-	if (typeof manifest.minAppVersion !== "string" || manifest.minAppVersion.trim() === "") {
-		throw new Error("manifest.json minAppVersion is missing or invalid.");
+	if (!isValidSemVer(manifest.minAppVersion)) {
+		throw new Error("manifest.json minAppVersion is missing or invalid. Use a SemVer such as 1.2.3.");
 	}
 
 	return {
