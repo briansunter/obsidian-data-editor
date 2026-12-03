@@ -1,9 +1,0 @@
-# YAML edits round-trip through the AST; preserve comments, anchors, aliases, tags; confirm lossy operations
-
-YAML files are parsed via the [`yaml`](https://eemeli.org/yaml/) library's CST/AST (not as plain JS objects). Each Operation clones the active AST document and mutates that candidate, preserving comments, anchors, aliases, tags, and multi-document structure without changing the input Document. Operations that the AST cannot preserve cleanly (type conversion, structural rewrites) prompt the user for confirmation; the prompt is toggleable in settings (`yamlConfirmLossy`). Cancelling discards the candidate Document.
-
-The alternative — parse YAML to a JS object, edit, re-serialise — is much simpler but discards every comment and anchor in the file. That would be unacceptable for the realistic YAML this plugin targets (Kubernetes manifests, GitHub Actions workflows, Hugo configs, Obsidian frontmatter), where the comments and anchors are load-bearing.
-
-The trade-off is a larger adapter and the maintenance burden of an AST-aware code path, accepted because data fidelity is the product promise. The lossy-edit confirmation prompt exists so users are never silently surprised when the AST genuinely cannot preserve a change. Adapter immutability is part of the boundary contract: `applyOperation` returns a new Document and leaves its input serially identical.
-
-Some valid YAML semantics cannot be represented safely by the editor's string/index `DataPath` model. Non-string keys, reserved merge keys, special collection tags, duplicate anchors, object-valued scalars, precision-unsafe numbers, and excessive alias expansion therefore cross an explicit capability boundary: unsafe expansion is rejected, while representationally ambiguous documents remain byte-preserved and source-only.
