@@ -2,9 +2,7 @@
 
 Open a JSON or YAML file as an editable tree. Expand a long list, find a value by path, or switch to **Split** to see how a tree edit changes the source. YAML comments and anchors are preserved for supported edits.
 
-[Watch the narrated walkthrough (35 seconds)](https://raw.githubusercontent.com/briansunter/obsidian-data-editor/master/docs/walkthrough.mp4)
-
-[Read the narration script](./docs/narration-script.md)
+https://github.com/user-attachments/assets/ca6f671f-1703-4d2f-84b9-4cec60cafef0
 
 ![A coffee recipe in split view, with its editable YAML tree and source side by side](./docs/screenshots/tree-source-split.png)
 
