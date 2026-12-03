@@ -3,7 +3,8 @@
 	"name": "Data Editor",
 	"version": "1.0.0",
 	"minAppVersion": "1.1.0",
-	"description": "Edit JSON and YAML files in a visual tree editor.",
-	"author": "briansunter",
-	"isDesktopOnly": false
+	"description": "Explore and edit JSON and YAML in a tree, compare it with the source, and validate files against local schemas.",
+	"author": "Brian Sunter",
+	"isDesktopOnly": false,
+	"authorUrl": "https://github.com/briansunter"
 }

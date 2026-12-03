@@ -1,14 +1,24 @@
-# Obsidian Data Editor
+# Data Editor
 
-Edit JSON and YAML files inside Obsidian with a visual tree editor.
+Open a JSON or YAML file as an editable tree. Expand a long list, find a value by path, or switch to **Split** to see how a tree edit changes the source. YAML comments and anchors are preserved for supported edits.
 
-The plugin registers a custom file view for `.json`, `.yaml`, and `.yml` files. Documents are parsed into a collapsible tree where you can browse nested data, edit scalar values inline, add or remove keys and items, search by key/value/path, and copy paths. A CodeMirror-backed source mode and a side-by-side split mode are always available, so unusual constructs are never trapped behind the GUI.
+![A coffee recipe in split view, with its editable YAML tree and source side by side](./docs/screenshots/tree-source-split.png)
 
-Requires Obsidian 1.1.0 or newer. Saves use Obsidian's atomic file-processing API to detect concurrent edits from other panes or tools.
+## Try it
 
-YAML files keep their comments, anchors, aliases, tags, and multi-document structure across edits whenever the operation supports preservation. Schema validation can be enabled per file glob from the settings tab; schemas are loaded from inside the vault. No network requests are made.
+1. Open a `.json`, `.yaml`, or `.yml` file in your vault.
+2. Expand an object or array and select a row. Double-click a scalar value to edit it.
+3. Select **Split** to compare the tree and source. **Save now** writes the document immediately. Auto-save is enabled by default.
 
-![A YAML reading list in split mode, with a book title selected in the tree and its source visible alongside it](docs/screenshots/tree-source-split.png)
+Files and optional validation schemas stay in your vault. The plugin works offline.
+
+## Install
+
+Requires Obsidian 1.1.0 or later.
+
+1. Download `main.js`, `manifest.json`, and `styles.css` from the [latest release](https://github.com/briansunter/obsidian-data-editor/releases/latest).
+2. Place all three files in `.obsidian/plugins/data-editor/` inside your vault.
+3. Reload Obsidian, open **Settings → Community plugins**, and enable **Data Editor**.
 
 ## Features
 
@@ -47,6 +57,8 @@ YAML files keep their comments, anchors, aliases, tags, and multi-document struc
 - Manual `Save now` from the toolbar
 - Saving is blocked (both manual and auto) while the document has parse errors; override with the "Allow saving invalid source" advanced setting
 
+![A search for temperature highlights the matching property in the recipe tree](./docs/screenshots/tree-search.png)
+
 ## Settings
 
 The settings tab exposes general (default mode, expansion depth, auto-save), JSON (indentation, sort keys on save, trailing newline), YAML (show anchors / aliases, confirm lossy operations), schema validation (enable, mapping table), and advanced (large-file threshold, allow saving invalid source) sections.
@@ -80,3 +92,5 @@ bun run dev:vault   # rebuilds on .ts changes and syncs main.js / manifest.json 
 ## License
 
 0BSD
+
+Third-party license texts are included in the [bundled dependency notices](./THIRD-PARTY-NOTICES.txt).
