@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
-import { clearSchemaCache, compileSchema, validateAgainstSchema } from "../src/schema/ajvValidator";
+import { clearSchemaCache, compileSchema, validateAgainstSchema } from "../src/schema/schemaValidator";
 
 afterEach(() => {
 	clearSchemaCache();

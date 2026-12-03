@@ -11,10 +11,10 @@ export interface DebouncedSaveScheduler {
 
 const DEFAULT_TIMERS: SaveTimerApi = {
 	set(callback, delayMs) {
-		return setTimeout(callback, delayMs);
+		return window.setTimeout(callback, delayMs);
 	},
 	clear(handle) {
-		clearTimeout(handle as ReturnType<typeof setTimeout>);
+		window.clearTimeout(handle as number);
 	},
 };
 

@@ -1,5 +1,6 @@
 {
 	"compilerOptions": {
+		"resolveJsonModule": true,
 		"baseUrl": "src",
 		"inlineSourceMap": true,
 		"inlineSources": true,
@@ -20,9 +21,8 @@
 		"jsx": "react-jsx",
 		"lib": [
 			"DOM",
-			"ES5",
-			"ES6",
-			"ES7"
+			"DOM.Iterable",
+			"ES2022"
 		]
 	},
 	"include": [

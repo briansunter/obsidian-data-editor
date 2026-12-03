@@ -604,14 +604,14 @@ function applyYamlOperation(doc: Document, op: DataOperation, diagnostics: NodeD
 				if (isScalar(doc.contents) && !isContainerValue(op.value)) {
 					if (hasIncompatibleScalarTag(doc.contents, op.value)) {
 						refuseAliasedAnchorRemoval(doc, doc.contents, diagnostics);
-						doc.contents = doc.createNode(op.value) as ParsedNode;
+						doc.contents = doc.createNode(op.value);
 						return { level: "warn", reason: "Changing the scalar type dropped an incompatible YAML tag" };
 					}
 					setYamlScalarValue(doc.contents, op.value);
 					return null;
 				}
 				refuseAliasedAnchorRemoval(doc, doc.contents, diagnostics);
-				doc.contents = doc.createNode(op.value) as ParsedNode;
+				doc.contents = doc.createNode(op.value);
 				if (wasEmpty) return null;
 				return { level: "warn", reason: "Replacing the root may drop top-level comments" };
 			}
@@ -830,7 +830,7 @@ function applyYamlOperation(doc: Document, op: DataOperation, diagnostics: NodeD
 			const applyScalarInPlace = (target: Scalar): LossyInfo | null => {
 				if (hasIncompatibleScalarTag(target, converted.value)) {
 					refuseAliasedAnchorRemoval(doc, target, diagnostics);
-					if (segs.length === 0) doc.contents = doc.createNode(converted.value) as ParsedNode;
+					if (segs.length === 0) doc.contents = doc.createNode(converted.value);
 					else doc.setIn(segs, doc.createNode(converted.value));
 					return { level: "warn", reason: "Type conversion dropped an incompatible YAML tag" };
 				}
@@ -846,7 +846,7 @@ function applyYamlOperation(doc: Document, op: DataOperation, diagnostics: NodeD
 				}
 				const wasEmpty = doc.contents === null;
 				refuseAliasedAnchorRemoval(doc, doc.contents, diagnostics);
-				doc.contents = doc.createNode(converted.value) as ParsedNode;
+				doc.contents = doc.createNode(converted.value);
 				if (wasEmpty) return null;
 				return { level: "warn", reason: lossReason ?? "Type conversion replaced the root" };
 			}

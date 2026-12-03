@@ -29,7 +29,6 @@ interface TreePaneProps {
 	onDuplicate: (node: TreeNode) => void;
 	onMoveUp: (node: TreeNode) => void;
 	onMoveDown: (node: TreeNode) => void;
-	onCopyPath: (node: TreeNode) => void;
 	onConvertType: (node: TreeNode, type: StructuredValueType) => void;
 }
 
@@ -58,7 +57,6 @@ export default function TreePane(props: TreePaneProps) {
 		onDuplicate,
 		onMoveUp,
 		onMoveDown,
-		onCopyPath,
 		onConvertType,
 	} = props;
 	const treeRef = useRef<HTMLDivElement | null>(null);
@@ -155,7 +153,6 @@ export default function TreePane(props: TreePaneProps) {
 						onDuplicate={() => onDuplicate(node)}
 						onMoveUp={() => onMoveUp(node)}
 						onMoveDown={() => onMoveDown(node)}
-						onCopyPath={() => onCopyPath(node)}
 						onConvertType={(t) => onConvertType(node, t)}
 					/>
 				))}

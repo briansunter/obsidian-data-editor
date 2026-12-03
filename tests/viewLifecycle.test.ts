@@ -105,7 +105,7 @@ function makeHarness(
 function tfile(path: string): TFile {
 	const name = path.split("/").pop() ?? path;
 	// Test fake standing in for a vault file; never a real TFile narrow.
-	// eslint-disable-next-line obsidianmd/no-tfile-tfolder-cast
+
 	return { path, name, extension: name.split(".").pop() ?? "" } as unknown as TFile;
 }
 

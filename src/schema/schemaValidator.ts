@@ -1,29 +1,18 @@
-import Ajv, { type ErrorObject, type ValidateFunction } from "ajv";
-import addFormats from "ajv-formats";
+import { prepareSchema, type SchemaIssue as ErrorObject, type ValidateFunction } from "./draft7";
 import { createDiagnostic, type NodeDiagnostic } from "../model/diagnostics";
 import type { DataFormat } from "../view/viewTypes";
 import type { DataPath, DataPathSegment } from "../model/path";
 
 interface CacheEntry {
+	schema: Record<string, unknown>;
 	schemaText: string;
 	schemaId: string | undefined;
 	validator: ValidateFunction;
 }
 
 const validatorCache = new Map<string, CacheEntry>();
-let ajv: Ajv | null = null;
-
-function getAjv(): Ajv {
-	if (!ajv) {
-		ajv = new Ajv({ allErrors: true, strict: false });
-		addFormats(ajv);
-	}
-	return ajv;
-}
-
 export function clearSchemaCache(): void {
 	validatorCache.clear();
-	ajv = null;
 }
 
 export function compileSchema(schemaPath: string, schemaText: string): ValidateFunction | null {
@@ -44,17 +33,14 @@ export function compileSchema(schemaPath: string, schemaText: string): ValidateF
 			return null;
 		}
 
-		const instance = getAjv();
-		if (existing?.schemaId && instance.getSchema(existing.schemaId) === existing.validator) {
-			instance.removeSchema(existing.schemaId);
-		}
-
-		const validator = instance.compile(schema);
+		const references = [...validatorCache.values()].filter(entry => entry.schemaId && entry.schemaId !== schema.$id && entry !== existing).map(entry => entry.schema);
+		const validator = prepareSchema(schema, references);
 		if ((validator as unknown as { $async?: boolean }).$async === true) {
 			console.warn("Data Editor: async ($async) schemas are not supported");
 			return null;
 		}
 		validatorCache.set(schemaPath, {
+			schema,
 			schemaText,
 			schemaId: typeof schema.$id === "string" ? schema.$id : undefined,
 			validator,
@@ -120,8 +106,10 @@ function formatErrorDetail(e: ErrorObject): string {
 	if (e.keyword === "additionalProperties" && typeof e.params.additionalProperty === "string") {
 		return `Unexpected property ${JSON.stringify(e.params.additionalProperty)}`;
 	}
-	if (e.keyword === "type" && e.params?.type) {
-		return `Expected ${String(e.params.type)}`;
+	if (e.keyword === "type") {
+		const types = e.params.type;
+		if (typeof types === "string") return `Expected ${types}`;
+		if (Array.isArray(types)) return `Expected ${types.join(" or ")}`;
 	}
 	return base;
 }

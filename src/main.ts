@@ -6,7 +6,7 @@ import { normalizeSettings } from "./settingsModel";
 export type SettingsChangeListener = (settings: DataEditorSettings) => void;
 
 export default class DataEditorPlugin extends Plugin {
-	settings!: DataEditorSettings;
+	declare settings: DataEditorSettings;
 	private readonly settingsListeners = new Set<SettingsChangeListener>();
 
 	async onload() {

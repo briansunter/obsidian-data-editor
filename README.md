@@ -16,9 +16,17 @@ Files and optional validation schemas stay in your vault. The plugin works offli
 
 Requires Obsidian 1.1.0 or later.
 
+Open **Settings → Community plugins → Browse**, search for **Data Editor**, then choose **Install** and **Enable**. [View the directory listing](https://community.obsidian.md/plugins/data-editor).
+
+For a manual installation:
+
 1. Download `main.js`, `manifest.json`, and `styles.css` from the [latest release](https://github.com/briansunter/obsidian-data-editor/releases/latest).
 2. Place all three files in `.obsidian/plugins/data-editor/` inside your vault.
 3. Reload Obsidian, open **Settings → Community plugins**, and enable **Data Editor**.
+
+## Local schema validation
+
+The optional schema validator interprets the JSON schemas you configure in your vault. Files and validation results stay local.
 
 ## Features
 
@@ -47,7 +55,7 @@ Requires Obsidian 1.1.0 or later.
 - Split mode shows the tree and source side by side, or stacks them when the Obsidian pane is narrow
 
 ### Validation
-- JSON Schema validation via AJV (draft-07 by default)
+- JSON Schema validation using the local Draft 7 interpreter
 - Schemas mapped to file globs in the settings tab (`pattern => path/to/schema.json`); patterns use `*` (any chars except `/`) and `**` (any chars)
 - Diagnostics surface inline on the affected row, in a diagnostics panel below the tree, and in the status bar
 - Vault-local only — no schemas are fetched over the network
@@ -94,3 +102,5 @@ bun run dev:vault   # rebuilds on .ts changes and syncs main.js / manifest.json 
 0BSD
 
 Third-party license texts are included in the [bundled dependency notices](./THIRD-PARTY-NOTICES.txt).
+
+Portions derived from the Obsidian plugin template are copyright (C) 2020–2025 by Dynalist Inc. and distributed under the same 0BSD license.

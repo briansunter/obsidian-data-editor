@@ -127,7 +127,6 @@ describe("accessible component markup", () => {
 				onDuplicate: noOp,
 				onMoveUp: noOp,
 				onMoveDown: noOp,
-				onCopyPath: noOp,
 				onConvertType: noOp,
 			}),
 		);
@@ -140,7 +139,6 @@ describe("accessible component markup", () => {
 		expect(currentMatchTag).not.toContain("aria-selected");
 		expect(markup).toContain('aria-label="Add child"');
 		expect(markup).toMatch(/<select[^>]*aria-label="Convert type"/);
-		expect(markup).toContain('aria-label="Copy path"');
 		expect(markup).toContain('aria-label="Edit key"');
 		expect(markup).not.toContain('aria-label="Add child" tabindex="-1"');
 		expect(markup).toContain('role="img" aria-label="info: Optional value is missing"');

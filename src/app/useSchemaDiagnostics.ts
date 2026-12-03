@@ -6,8 +6,8 @@ import {
 	buildSchemaRegistry,
 	parseSchemaMappingsWithDiagnostics,
 } from "../schema/schemaRegistry";
-import { compileSchema, validateAgainstSchema } from "../schema/ajvValidator";
-import type { ValidateFunction } from "ajv";
+import { compileSchema, validateAgainstSchema } from "../schema/schemaValidator";
+import type { ValidateFunction } from "../schema/draft7";
 
 interface SchemaOptions {
 	settings: DataEditorSettings;

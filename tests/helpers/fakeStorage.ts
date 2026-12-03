@@ -27,11 +27,12 @@ export function makeFakeStorage(): FakeStorage {
 		},
 		clear: () => data.clear(),
 	};
-	return storage as FakeStorage;
+	return storage;
 }
 
 export function useStorage(storage: FakeStorage | undefined): void {
-	const scope = globalThis as Record<string, unknown>;
+	if (typeof window === "undefined") Object.defineProperty(globalThis, "window", { value: globalThis, configurable: true, writable: true });
+	const scope = window as unknown as Record<string, unknown>;
 	if (storage === undefined) delete scope.localStorage;
 	else scope.localStorage = storage;
 }

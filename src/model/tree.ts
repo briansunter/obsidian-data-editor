@@ -73,7 +73,7 @@ export function valuePreview(value: unknown, valueType: ValueType): string {
 
 export function childCountOf(value: unknown): number {
 	if (Array.isArray(value)) return value.length;
-	if (value !== null && typeof value === "object") return Object.keys(value as Record<string, unknown>).length;
+	if (value !== null && typeof value === "object") return Object.keys(value).length;
 	return 0;
 }
 

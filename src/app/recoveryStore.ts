@@ -61,12 +61,10 @@ function legacyKey(filePath: string): string {
 
 function storage(): Storage | null {
 	try {
-		// eslint-disable-next-line no-restricted-globals
-		if (typeof localStorage !== "undefined") return globalThis.localStorage;
+		return window.localStorage ?? null;
 	} catch {
 		return null;
 	}
-	return null;
 }
 
 const memoryFallback = new Map<string, RecoveryRecord>();

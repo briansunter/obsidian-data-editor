@@ -20,7 +20,6 @@ import CodeMirrorSource from "../components/CodeMirrorSource";
 import DiagnosticsPanel from "../components/DiagnosticsPanel";
 import EmptyDocumentPlaceholder from "../components/EmptyDocumentPlaceholder";
 import PendingRootEditor from "../components/PendingRootEditor";
-import { copyText } from "../utils/clipboard";
 import { useSchemaDiagnostics } from "./useSchemaDiagnostics";
 import type { NodeDiagnostic } from "../model/diagnostics";
 import {
@@ -161,6 +160,11 @@ export default function DataEditorApp({
 	const initializedExpanded = useRef(false);
 	const lastHistoryEditRef = useRef<HistoryEditMeta | null>(null);
 	const revisionRef = useRef(0);
+	const [lossyEdit, setLossyEdit] = useState<{ reason: string; operation: DataOperation; revision: number } | null>(null);
+	const confirmDialog = useRef<HTMLDialogElement>(null);
+	useEffect(() => {
+		if (lossyEdit) confirmDialog.current?.showModal();
+	}, [lossyEdit]);
 	const sessionIdRef = useRef<string | null>(null);
 	if (sessionIdRef.current === null) sessionIdRef.current = makeSessionId();
 	const sourceRef = useRef(initialSource);
@@ -192,6 +196,7 @@ export default function DataEditorApp({
 	});
 
 	useEffect(() => {
+		setLossyEdit(null);
 		setSource(initialSource);
 		setSavedSource(initialSource);
 		sourceRef.current = initialSource;
@@ -329,7 +334,7 @@ export default function DataEditorApp({
 	);
 
 	const dispatch = useCallback(
-		(op: DataOperation) => {
+		(op: DataOperation, confirmed = false) => {
 			if (!adapter || !document) {
 				setLastError("Cannot edit: parse error");
 				return;
@@ -352,14 +357,9 @@ export default function DataEditorApp({
 				setLastError(prepared.lossiness.reason);
 				return;
 			}
-			if (prepared.lossiness && format === "yaml" && settings.yamlConfirmLossy) {
-				// eslint-disable-next-line no-alert
-				const proceed = window.confirm(
-					`This YAML edit may not preserve formatting:\n\n${prepared.lossiness.reason}\n\nApply anyway?`,
-				);
-				if (!proceed) {
-					return;
-				}
+			if (prepared.lossiness && format === "yaml" && settings.yamlConfirmLossy && !confirmed) {
+				setLossyEdit({ reason: prepared.lossiness.reason, operation: op, revision: revisionRef.current });
+				return;
 			}
 			if (prepared.text === source) {
 				setOperationDiagnostics(prepared.diagnostics);
@@ -525,11 +525,6 @@ export default function DataEditorApp({
 		[dispatch],
 	);
 
-	const handleCopyPath = useCallback((node: TreeNode) => {
-		// Copy the pointer exactly: root is "" (RFC 6901), distinct from "/"
-		// which addresses the empty-string member name.
-		void copyText(pathToJsonPointer(node.path));
-	}, []);
 
 	const handleConvertType = useCallback(
 		(node: TreeNode, type: StructuredValueType) => {
@@ -674,6 +669,17 @@ export default function DataEditorApp({
 
 	return (
 		<div className="data-editor-container">
+			{lossyEdit && (
+				<dialog ref={confirmDialog} aria-label="Confirm YAML edit" onClose={() => setLossyEdit(null)}>
+					<h3>Apply this YAML edit?</h3>
+					<p>{lossyEdit.reason}</p>
+					<button onClick={() => confirmDialog.current?.close()}>Cancel</button>
+					<button className="mod-warning" onClick={() => {
+						confirmDialog.current?.close();
+						if (lossyEdit.revision === revisionRef.current) dispatch(lossyEdit.operation, true);
+					}}>Apply edit</button>
+				</dialog>
+			)}
 			{recoveryNotice && (
 				<div className="data-editor-recovery-banner" role="alert">
 					<span>
@@ -774,7 +780,6 @@ export default function DataEditorApp({
 							onDuplicate={handleDuplicate}
 							onMoveUp={handleMoveUp}
 							onMoveDown={handleMoveDown}
-							onCopyPath={handleCopyPath}
 							onConvertType={handleConvertType}
 						/>
 					)}

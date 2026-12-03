@@ -29,7 +29,6 @@ interface TreeRowProps {
 	onDuplicate: () => void;
 	onMoveUp: () => void;
 	onMoveDown: () => void;
-	onCopyPath: () => void;
 	onConvertType: (type: StructuredValueType) => void;
 }
 
@@ -72,7 +71,6 @@ export default function TreeRow(props: TreeRowProps) {
 		onDuplicate,
 		onMoveUp,
 		onMoveDown,
-		onCopyPath,
 		onConvertType,
 	} = props;
 
@@ -284,7 +282,6 @@ export default function TreeRow(props: TreeRowProps) {
 						<IconButton icon="trash-2" title="Delete" variant="danger" onClick={onDelete} />
 					</>
 				)}
-				<IconButton icon="link" title="Copy path" onClick={onCopyPath} />
 			</span>
 		</div>
 	);

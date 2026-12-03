@@ -372,7 +372,7 @@ function sortKeysDeep(value: unknown): unknown {
 	if (Array.isArray(value)) return value.map(sortKeysDeep);
 	if (value !== null && typeof value === "object") {
 		const out: Record<string, unknown> = {};
-		for (const k of Object.keys(value as Record<string, unknown>).sort()) {
+		for (const k of Object.keys(value).sort()) {
 			setOwnJsonProperty(out, k, sortKeysDeep((value as Record<string, unknown>)[k]));
 		}
 		return out;
@@ -658,7 +658,7 @@ function applyOperationToValue(root: unknown, op: DataOperation, diagnostics: No
 				current !== null && typeof current === "object"
 					? Array.isArray(current)
 						? current.length
-						: Object.keys(current as Record<string, unknown>).length
+						: Object.keys(current).length
 					: 0;
 			// Empty containers carry no content: converting {} -> 0 is not lossy.
 			const lossy = isContainer ? containerSize > 0 : converted.lossy;
