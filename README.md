@@ -71,7 +71,7 @@ bun run dev         # watch build (writes main.js to repo root)
 bun run build       # source type-check + production bundle
 bun run typecheck:tooling  # strict type-check for tests and Bun scripts
 bun run lint
-bun test            # Bun unit and component tests
+bun run test        # Bun unit and component tests
 bun run test:coverage  # Bun test suite with coverage
 bun run smoke       # adapter contract smoke tests
 bun run validate:release  # validate release metadata and a built main.js

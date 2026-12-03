@@ -13,10 +13,10 @@
 		"typecheck:tooling": "bun x tsc --noEmit --project tsconfig.tooling.json",
 		"build": "bun run typecheck && bun esbuild.config.mjs production",
 		"validate:release": "bun scripts/validate-release.ts",
-		"check": "bun run build && bun run typecheck:tooling && bun run validate:release && bun run lint && bun test tests/ && bun run smoke",
+		"check": "bun run build && bun run typecheck:tooling && bun run validate:release && bun run lint && bun run test && bun run smoke",
 		"smoke": "bun scripts/smoke.ts",
-		"test": "bun test tests/",
-		"test:coverage": "bun test tests/ --coverage",
+		"test": "bun test --isolate tests/",
+		"test:coverage": "bun test --isolate tests/ --coverage",
 		"version": "bun version-bump.mjs && git add manifest.json versions.json",
 		"lint": "bun x eslint ."
 	},
