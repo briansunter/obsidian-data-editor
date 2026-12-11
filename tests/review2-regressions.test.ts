@@ -546,3 +546,106 @@ describe("recovery backend precedence", () => {
 		}
 	});
 });
+
+// --- Mixed persistent/memory version reconciliation --------------------------
+
+describe("mixed-backend version reconciliation", () => {
+	test("discarding the displayed version retires its superseded replica", () => {
+		const file = freshFile();
+		const fake = makeFakeStorage();
+		useStorage(fake);
+		try {
+			writeRecoveryCopy(file, "session-A-v1", "first", "session-A");
+			fake.failWrites = true;
+			writeRecoveryCopy(file, "session-A-v2", "second", "session-A");
+			fake.failWrites = false;
+			const displayed = readRecoveryCopy(file);
+			if (!displayed) throw new Error("no recovery displayed");
+			expect(displayed.source).toBe("session-A-v2");
+			const result = discardRecoveryRecord(file, {
+				sessionId: displayed.sessionId,
+				rev: displayed.rev,
+				source: displayed.source,
+			});
+			expect(result.removed).toBe(true);
+			expect(readRecoveryCopy(file)).toBeNull();
+		} finally {
+			clearAllRecoveryCopies(file);
+		}
+	});
+
+	test("superseded replicas are not offered as independent drafts", () => {
+		const file = freshFile();
+		const fake = makeFakeStorage();
+		useStorage(fake);
+		try {
+			writeRecoveryCopy(file, "session-A-v1", "first", "session-A");
+			fake.failWrites = true;
+			writeRecoveryCopy(file, "session-A-v2", "second", "session-A");
+			fake.failWrites = false;
+			// Displaying V2 must not surface superseded V1 as actionable.
+			expect(findActionableRecovery(file, "session-A-v2")).toBeNull();
+		} finally {
+			clearAllRecoveryCopies(file);
+		}
+	});
+
+	test("acknowledging the current version retires superseded replicas", () => {
+		const file = freshFile();
+		const fake = makeFakeStorage();
+		useStorage(fake);
+		try {
+			writeRecoveryCopy(file, "session-A-v1", "first", "session-A");
+			fake.failWrites = true;
+			writeRecoveryCopy(file, "session-A-v2", "second", "session-A");
+			fake.failWrites = false;
+			clearRecoveryForText(file, "session-A-v2");
+			expect(readRecoveryCopy(file)).toBeNull();
+		} finally {
+			clearAllRecoveryCopies(file);
+		}
+	});
+
+	test("acknowledging an older replica keeps the divergent current draft", () => {
+		const file = freshFile();
+		const fake = makeFakeStorage();
+		useStorage(fake);
+		try {
+			writeRecoveryCopy(file, "session-A-v1", "first", "session-A");
+			fake.failWrites = true;
+			writeRecoveryCopy(file, "session-A-v2", "second", "session-A");
+			fake.failWrites = false;
+			clearRecoveryForText(file, "session-A-v1");
+			expect(readRecoveryCopy(file)?.source).toBe("session-A-v2");
+		} finally {
+			clearAllRecoveryCopies(file);
+		}
+	});
+});
+
+// --- Vault-scoped recovery isolation -----------------------------------------
+
+describe("vault-scoped recovery", () => {
+	test("identical paths in different vaults stay isolated", async () => {
+		const { setRecoveryVaultScope } = await import("../src/app/recoveryStore");
+		const fake = makeFakeStorage();
+		useStorage(fake);
+		try {
+			setRecoveryVaultScope("vaultA");
+			writeRecoveryCopy("note.json", "vault-A-draft", "x", "s1");
+			setRecoveryVaultScope("vaultB");
+			expect(readRecoveryCopy("note.json")).toBeNull();
+			writeRecoveryCopy("note.json", "vault-B-draft", "x", "s1");
+			expect(readRecoveryCopy("note.json")?.source).toBe("vault-B-draft");
+			setRecoveryVaultScope("vaultA");
+			expect(readRecoveryCopy("note.json")?.source).toBe("vault-A-draft");
+		} finally {
+			setRecoveryVaultScope("vaultA");
+			clearAllRecoveryCopies("note.json");
+			setRecoveryVaultScope("vaultB");
+			clearAllRecoveryCopies("note.json");
+			setRecoveryVaultScope(null);
+			useStorage(undefined);
+		}
+	});
+});

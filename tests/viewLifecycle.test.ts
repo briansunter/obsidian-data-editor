@@ -231,11 +231,65 @@ describe("view honors blocked close results", () => {
 			// The valid disk file survives; the late invalid draft is recovered,
 			// not written through the normal save path — and the switch still
 			// completes because the draft is durably preserved.
-			expect(disk["a.json"]).toBe('{"ok":true}');
-			expect(prepareCalls).toBe(2);
-			expect(readRecoveryCopy("a.json")?.source).toBe("{invalid");
-			expect(loadedSessionOf(view)?.file.path).toBe("b.json");
-			expect(renders.length).toBe(2);
+		expect(disk["a.json"]).toBe('{"ok":true}');
+		expect(prepareCalls).toBe(2);
+		expect(readRecoveryCopy("a.json")?.source).toBe("{invalid");
+		expect(loadedSessionOf(view)?.file.path).toBe("b.json");
+		expect(renders.length).toBe(2);
+		} finally {
+			useStorage(undefined);
+		}
+	});
+
+	test("same-file reload mounts the snapshot refreshed after late preservation", async () => {
+		resetSpies();
+		const fake = makeFakeStorage();
+		useStorage(fake);
+		const disk: Record<string, string> = { "a.json": "{}" };
+		let current = "{}";
+		let acknowledged = "{}";
+		let readCalls = 0;
+		let releaseRead!: (text: string) => void;
+		const readGate = new Promise<string>((resolve) => {
+			releaseRead = resolve;
+		});
+		try {
+			const { view } = makeHarness(disk, {
+				read: (file) => {
+					readCalls += 1;
+					if (readCalls === 2) return readGate;
+					return Promise.resolve(disk[file.path] ?? "");
+				},
+			});
+			await view.onLoadFile(tfile("a.json"));
+			const { prepareSessionUnload } = await import("../src/app/sessionClose");
+			registerPrepareUnload(() => {
+				return prepareSessionUnload({
+					filePath: "a.json",
+					sessionId: "view-test-session",
+					canPersistSource: () => true,
+					getRevision: () => 1,
+					getCurrentSource: () => current,
+					getSavedSource: () => acknowledged,
+					flush: () => Promise.resolve(),
+					saveNow: (text) => {
+						disk["a.json"] = text;
+						acknowledged = text;
+						return Promise.resolve();
+					},
+				});
+			});
+			const reloading = view.onLoadFile(tfile("a.json"));
+			// A late edit lands while the incoming read is pending; the
+			// second preservation writes it, and the reload must mount the
+			// refreshed disk content rather than the stale capture.
+			current = '{"late":true}';
+			releaseRead("{}");
+			await reloading;
+			expect(disk["a.json"]).toBe('{"late":true}');
+			const session = loadedSessionOf(view) as unknown as { source: string; baseline: string };
+			expect(session.source).toBe('{"late":true}');
+			expect(session.baseline).toBe('{"late":true}');
 		} finally {
 			useStorage(undefined);
 		}

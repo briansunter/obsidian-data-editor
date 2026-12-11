@@ -6,6 +6,7 @@ import type { DataEditorSettings } from "../settings";
 import { VIEW_TYPE_DATA_EDITOR, detectFormat, type DataFormat } from "./viewTypes";
 import { resolveFileSave } from "./fileConflict";
 import type { CloseResult, PrepareUnloadFn } from "../app/closeOutcome";
+import { setRecoveryVaultScope } from "../app/recoveryStore";
 
 export { VIEW_TYPE_DATA_EDITOR } from "./viewTypes";
 
@@ -26,7 +27,17 @@ export class DataEditorView extends FileView {
 	constructor(leaf: WorkspaceLeaf, plugin: DataEditorPlugin) {
 		super(leaf);
 		this.plugin = plugin;
+		// Isolate recovery records per vault when the host shares one
+		// storage backend. Falls back to unscoped storage when the vault
+		// name is unavailable (including test fakes).
+		setRecoveryVaultScope(this.resolveVaultScope());
 		this.register(this.plugin.subscribeToSettings((settings) => this.renderCurrentFile(settings)));
+	}
+
+	private resolveVaultScope(): string | null {
+		const vault = this.app.vault as unknown as { getName?: () => unknown };
+		const name = typeof vault.getName === "function" ? vault.getName() : null;
+		return typeof name === "string" && name.length > 0 ? name : null;
 	}
 
 	getViewType(): string {
@@ -67,6 +78,18 @@ export class DataEditorView extends FileView {
 		const lateResult = await this.prepareCurrentSessionForUnload();
 		if (generation !== this.loadGeneration) return;
 		if (lateResult?.kind === "blocked") return;
+		if (this.loadedDataFile && this.loadedDataFile.file.path === file.path) {
+			// Same-file reload: late preservation may just have written a
+			// newer draft to disk. Refresh the snapshot instead of mounting
+			// the stale captured content over it.
+			try {
+				content = await this.app.vault.read(file);
+			} catch (error) {
+				if (generation !== this.loadGeneration) return;
+				throw error;
+			}
+			if (generation !== this.loadGeneration) return;
+		}
 
 		this.loadedDataFile = {
 			file,
