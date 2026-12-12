@@ -54,12 +54,15 @@ describe("jsonAdapter.parse", () => {
 		expect(r.diagnostics[0]?.source).toBe("parser");
 	});
 
-	test("rejects non-finite numbers produced by JSON number literals", () => {
+	test("keeps overflowing number literals source-only instead of reporting invalid JSON", () => {
+		// 1e400 is valid RFC 8259 JSON that parses to Infinity. It must stay
+		// saveable in source mode, while tree edits stay refused.
 		const r = jsonAdapter.parse('{"value":1e400}');
-		expect(r.ok).toBe(false);
-		expect(r.document).toBeNull();
-		expect(r.diagnostics[0]?.severity).toBe("error");
-		expect(r.diagnostics[0]?.source).toBe("parser");
+		expect(r.ok).toBe(true);
+		expect(r.document?.treeSupported).toBe(false);
+		expect(r.diagnostics[0]?.severity).toBe("warning");
+		expect(r.diagnostics[0]?.message).toContain("1e400");
+		expect(jsonAdapter.parse("-1e400").document?.treeSupported).toBe(false);
 	});
 
 	test("accepts negative zero as JSON-semantic zero", () => {
@@ -838,5 +841,106 @@ describe("jsonAdapter round-trip", () => {
 		expect(doc0.value).toEqual({ a: 1, b: [10, 20] });
 		expect(r1.document.value).toEqual({ a: 5, b: [10, 20] });
 		expect(r2.document.value).toEqual({ a: 5, b: [10, 20, 30] });
+	});
+});
+
+describe("jsonAdapter integer-like key order", () => {
+	const keysOf = (doc: ParsedDocument): string[] => Object.keys(doc.value as object);
+
+	test("source whose integer-like keys a JS object would reorder is source-only", () => {
+		const r = jsonAdapter.parse('{"b":1,"10":2,"a":3}');
+		expect(r.ok).toBe(true);
+		expect(r.document?.treeSupported).toBe(false);
+		expect(r.diagnostics.some((d) => d.message.includes('"10"'))).toBe(true);
+		const edit = jsonAdapter.applyOperation(r.document as ParsedDocument, {
+			type: "set-value",
+			path: segs({ type: "key", key: "a" }),
+			value: 4,
+		});
+		expect(edit.ok).toBe(false);
+		expect(() => jsonAdapter.serialize(r.document as ParsedDocument, opts)).toThrow("source-only");
+	});
+
+	test("nested objects are checked too", () => {
+		expect(jsonAdapter.parse('{"x":{"z":1,"2":2}}').document?.treeSupported).toBe(false);
+		expect(jsonAdapter.parse('[{"z":1,"2":2}]').document?.treeSupported).toBe(false);
+	});
+
+	test("integer-like keys already in enumeration order stay tree-editable and round-trip", () => {
+		const doc = parse('{"200":"ok","404":"missing","note":"x"}');
+		expect(doc.treeSupported).toBeUndefined();
+		const r = jsonAdapter.applyOperation(doc, {
+			type: "set-value",
+			path: segs({ type: "key", key: "note" }),
+			value: "y",
+		});
+		expect(r.ok).toBe(true);
+		expect(jsonAdapter.serialize(r.document, opts).text).toBe(
+			'{\n  "200": "ok",\n  "404": "missing",\n  "note": "y"\n}',
+		);
+	});
+
+	test("non-canonical numeric strings are ordinary keys", () => {
+		for (const source of ['{"b":1,"01":2}', '{"b":1,"-1":2}', '{"b":1,"1.5":2}', '{"b":1,"4294967295":2}']) {
+			expect(jsonAdapter.parse(source).document?.treeSupported).toBeUndefined();
+		}
+	});
+
+	test("renaming a key to an integer-like key that would move is refused", () => {
+		const doc = parse('{"a":1,"b":2}');
+		const r = jsonAdapter.applyOperation(doc, {
+			type: "rename-key",
+			path: segs({ type: "key", key: "b" }),
+			nextKey: "5",
+		});
+		expect(r.ok).toBe(false);
+		expect(r.reason).toContain('"5"');
+		expect(keysOf(r.document)).toEqual(["a", "b"]);
+	});
+
+	test("renaming to an integer-like key that stays in place succeeds", () => {
+		const doc = parse('{"a":1,"b":2}');
+		const r = jsonAdapter.applyOperation(doc, {
+			type: "rename-key",
+			path: segs({ type: "key", key: "a" }),
+			nextKey: "5",
+		});
+		expect(r.ok).toBe(true);
+		expect(keysOf(r.document)).toEqual(["5", "b"]);
+	});
+
+	test("moving integer-like keys past each other is refused instead of a silent no-op", () => {
+		const doc = parse('{"1":"a","2":"b","c":3}');
+		const r = jsonAdapter.applyOperation(doc, {
+			type: "move-node",
+			path: segs({ type: "key", key: "2" }),
+			direction: "up",
+		});
+		expect(r.ok).toBe(false);
+		expect(keysOf(r.document)).toEqual(["1", "2", "c"]);
+	});
+
+	test("duplicating an integer-like key keeps existing keys in order", () => {
+		const doc = parse('{"0":"a","1":"b"}');
+		const r = jsonAdapter.applyOperation(doc, {
+			type: "duplicate-node",
+			path: segs({ type: "key", key: "0" }),
+		});
+		expect(r.ok).toBe(true);
+		expect(keysOf(r.document)).toEqual(["0", "1", "0_copy"]);
+	});
+
+	test("inserting an integer-like key keeps existing keys in order", () => {
+		const doc = parse('{"a":1}');
+		const r = jsonAdapter.applyOperation(doc, {
+			type: "insert-child",
+			parentPath: root(),
+			position: "child-end",
+			key: "7",
+			value: true,
+		});
+		expect(r.ok).toBe(true);
+		expect(keysOf(r.document)).toEqual(["7", "a"]);
+		expect(jsonAdapter.parse(jsonAdapter.serialize(r.document, opts).text).document?.treeSupported).toBeUndefined();
 	});
 });
