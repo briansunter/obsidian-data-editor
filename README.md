@@ -51,6 +51,7 @@ The optional schema validator interprets the JSON schemas you configure in your 
 - Operations preserve comments and anchors when the underlying yaml AST supports it; potentially-lossy edits prompt for confirmation (toggleable in settings)
 - Multi-document files exposed as switchable document tabs; all documents are saved together so unedited documents are never dropped
 - YAML constructs that cannot be represented unambiguously by string/index tree paths (for example non-string keys, special collection tags, precision-unsafe numbers, or duplicate anchors) remain available unchanged in source mode
+- Files whose aliases expand to more than 100 references open in source mode with a warning. That limit guards against alias-expansion attacks. Source edits save normally.
 
 ### Source / split mode
 - CodeMirror 6 source editor with JSON / YAML syntax highlighting, bracket matching, fold gutters, and line numbers

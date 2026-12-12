@@ -117,7 +117,7 @@ describe("yamlAdapter.parse", () => {
 		expect(result.document ? yamlAdapter.serialize(result.document, opts).text : "").toBe(source);
 	});
 
-	test("rejects excessive alias expansion before materializing a Document value", () => {
+	test("opens excessive alias expansion source-only, with a warning, and saves the source as is", () => {
 		const source = [
 			"a: &a [1, 2, 3, 4, 5]",
 			"b: &b [*a, *a, *a, *a, *a]",
@@ -128,12 +128,27 @@ describe("yamlAdapter.parse", () => {
 
 		const result = yamlAdapter.parse(source);
 
-		expect(result.ok).toBe(false);
-		expect(result.document).toBeNull();
-		expect(result.diagnostics[0]?.message).toContain("Excessive alias count");
+		expect(result.ok).toBe(true);
+		expect(result.document?.treeSupported).toBe(false);
+		expect(result.document?.value).toBeNull();
+		expect(result.diagnostics[0]?.severity).toBe("warning");
+		expect(result.diagnostics[0]?.message).toContain("more than 100 references");
+		expect(result.document ? yamlAdapter.buildTree(result.document, () => true) : null).toEqual([]);
+		expect(result.document ? yamlAdapter.serialize(result.document, opts).text : "").toBe(source);
+		// A source edit reparses the same way and serializes unchanged.
+		const edited = source.replace("d:", "e:");
+		const again = yamlAdapter.parse(edited);
+		expect(again.ok).toBe(true);
+		expect(again.document ? yamlAdapter.serialize(again.document, opts).text : "").toBe(edited);
+		const op = yamlAdapter.applyOperation(result.document!, {
+			type: "set-value",
+			path: { format: "yaml", segments: [{ type: "key", key: "a" }] },
+			value: 1,
+		});
+		expect(op.ok).toBe(false);
 	});
 
-	test("rejects excessive alias expansion in an inactive document", () => {
+	test("excessive alias expansion in an inactive document makes the file source-only", () => {
 		const source = [
 			"---",
 			"safe: true",
@@ -147,10 +162,10 @@ describe("yamlAdapter.parse", () => {
 
 		const result = yamlAdapter.parse(source);
 
-		expect(result.ok).toBe(false);
-		expect(result.document).toBeNull();
+		expect(result.ok).toBe(true);
+		expect(result.document?.treeSupported).toBe(false);
 		expect(result.diagnostics[0]?.message).toContain("[doc 2]");
-		expect(result.diagnostics[0]?.message).toContain("Excessive alias count");
+		expect(result.document ? yamlAdapter.serialize(result.document, opts).text : "").toBe(source);
 	});
 });
 

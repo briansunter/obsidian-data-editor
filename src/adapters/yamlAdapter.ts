@@ -58,6 +58,8 @@ interface YamlState {
 	version: number;
 	preservedEmptySource?: string;
 	preservedSource?: string;
+	/** Too many alias references to materialize safely: source mode only. */
+	aliasLimited?: boolean;
 }
 
 function getState(document: ParsedDocument): YamlState {
@@ -70,7 +72,8 @@ function activeDocument(state: YamlState): Document | null {
 
 function makeParsedDocument(state: YamlState): ParsedDocument {
 	const active = activeDocument(state);
-	const treeSupported = state.documents.every((document) => yamlNodeSupportsTree(document.contents));
+	const treeSupported =
+		!state.aliasLimited && state.documents.every((document) => yamlNodeSupportsTree(document.contents));
 	const value = active && treeSupported
 		? (active.toJS({ maxAliasCount: MAX_YAML_ALIAS_COUNT }) as unknown)
 		: null;
@@ -262,13 +265,26 @@ export const yamlAdapter: DataDocumentAdapter = {
 				return { ok: false, document: null, diagnostics };
 			}
 			let hasMaterializationError = false;
+			let aliasLimited = false;
 			documents.forEach((doc, index) => {
 				if (!yamlNodeSupportsTree(doc.contents)) return;
 				try {
 					doc.toJS({ maxAliasCount: MAX_YAML_ALIAS_COUNT });
 				} catch (error) {
-					hasMaterializationError = true;
 					const detail = error instanceof Error ? error.message : String(error);
+					if (/alias count/i.test(detail)) {
+						// The alias limit guards against expansion attacks while
+						// building the tree; the text itself is valid YAML, so it
+						// stays editable and saveable in source mode.
+						aliasLimited = true;
+						diagnostics.push(createDiagnostic({
+							severity: "warning",
+							source: "parser",
+							message: `${documents.length > 1 ? `[doc ${index + 1}] ` : ""}Tree editing disabled: aliases here expand to more than ${MAX_YAML_ALIAS_COUNT} references, the safety limit against alias-expansion attacks. Edit this file in source mode; saving works normally.`,
+						}));
+						return;
+					}
+					hasMaterializationError = true;
 					diagnostics.push(createDiagnostic({
 						severity: "error",
 						source: "parser",
@@ -296,9 +312,10 @@ export const yamlAdapter: DataDocumentAdapter = {
 				activeIndex: 0,
 				version: 0,
 				preservedEmptySource: preserveEmptySource ? source : undefined,
-				preservedSource: docList.some((doc) => !yamlNodeSupportsTree(doc.contents))
+				preservedSource: aliasLimited || docList.some((doc) => !yamlNodeSupportsTree(doc.contents))
 					? source
 					: undefined,
+				aliasLimited: aliasLimited || undefined,
 			};
 			return { ok: true, document: makeParsedDocument(state), diagnostics };
 		} catch (error) {
