@@ -27,6 +27,9 @@ export function createObsidianMock() {
 			register(fn: () => void): () => void {
 				return fn;
 			}
+			registerEvent(ref: unknown): unknown {
+				return ref;
+			}
 		},
 		Notice: class Notice {
 			constructor(message: string) {

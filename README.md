@@ -66,6 +66,8 @@ The optional schema validator interprets the JSON schemas you configure in your 
 - Auto-save with configurable debounce (default 500 ms)
 - Manual `Save now` from the toolbar
 - Saving is blocked (both manual and auto) while the document has parse errors; override with the "Allow saving invalid source" advanced setting
+- If another app or sync changes the open file, a Data Editor pane with no unsaved edits reloads the new contents. A pane with unsaved edits keeps them, reports the conflict, and never overwrites the other change.
+- JSON that tree edits cannot reproduce exactly opens in source mode. This covers precision-unsafe or overflowing numbers, duplicate keys, and integer-like keys such as `"10"` written after other keys.
 
 ![A search for temperature highlights the matching property in the recipe tree](./docs/screenshots/tree-search.png)
 

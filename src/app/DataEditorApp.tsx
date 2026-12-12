@@ -26,7 +26,12 @@ import {
 	prepareDocumentOperation,
 	prepareDocumentSerialization,
 } from "./documentOperations";
-import type { CloseResult, PrepareUnloadFn } from "./closeOutcome";
+import type {
+	CloseResult,
+	ExternalChangeFn,
+	ExternalChangeOutcome,
+	PrepareUnloadFn,
+} from "./closeOutcome";
 import {
 	clearRecoveryForText,
 	discardRecoveryRecord,
@@ -51,6 +56,7 @@ interface DataEditorAppProps {
 	watchVaultFile?: (path: string, listener: () => void) => () => void;
 	onSave: (text: string) => Promise<void>;
 	onPrepareUnload?: (prepare: PrepareUnloadFn | null) => void;
+	onExternalChange?: (handler: ExternalChangeFn | null) => void;
 }
 
 function pickAdapter(format: DataFormat): DataDocumentAdapter | null {
@@ -58,6 +64,9 @@ function pickAdapter(format: DataFormat): DataDocumentAdapter | null {
 	if (format === "yaml") return yamlAdapter;
 	return null;
 }
+
+export const EXTERNAL_CHANGE_CONFLICT_MESSAGE =
+	"File changed outside Data Editor. Your unsaved edits are kept here and will not overwrite it. Copy them, then reopen the file.";
 
 const MAX_UNDO_ENTRIES = 100;
 const MAX_UNDO_BYTES = 5 * 1024 * 1024;
@@ -95,6 +104,7 @@ export default function DataEditorApp({
 	watchVaultFile,
 	onSave,
 	onPrepareUnload,
+	onExternalChange,
 }: DataEditorAppProps) {
 	const adapter = useMemo(() => pickAdapter(format), [format]);
 
@@ -277,6 +287,45 @@ export default function DataEditorApp({
 		onPrepareUnload?.(prepareUnload);
 		return () => onPrepareUnload?.(null);
 	}, [onPrepareUnload, prepareUnload]);
+
+	// The file changed on disk outside this editor (sync, git, another app).
+	// A clean editor shows the new contents; unsaved edits are never
+	// replaced, and the conflict is reported now instead of at save time.
+	const handleExternalChange = useCallback(
+		(diskText: string): ExternalChangeOutcome => {
+			if (diskText === sourceRef.current) {
+				savedSourceRef.current = diskText;
+				setSavedSource(diskText);
+				setSaveError(null);
+				return "adopted";
+			}
+			if (sourceRef.current !== savedSourceRef.current) {
+				setSaveError(EXTERNAL_CHANGE_CONFLICT_MESSAGE);
+				return "kept-draft";
+			}
+			cancel();
+			setLossyEdit(null);
+			sourceRef.current = diskText;
+			savedSourceRef.current = diskText;
+			setSource(diskText);
+			setSavedSource(diskText);
+			revisionRef.current += 1;
+			// Undo would resurrect content that is no longer on disk.
+			setUndoStack([]);
+			setRedoStack([]);
+			lastHistoryEditRef.current = null;
+			setLastError(null);
+			setSaveError(null);
+			setOperationDiagnostics([]);
+			return "adopted";
+		},
+		[cancel],
+	);
+
+	useEffect(() => {
+		onExternalChange?.(handleExternalChange);
+		return () => onExternalChange?.(null);
+	}, [onExternalChange, handleExternalChange]);
 
 	useEffect(() => {
 		if (!canSave) cancel();

@@ -46,6 +46,8 @@ function testSettings(): DataEditorSettings {
 interface MountedApp {
 	container: HTMLDivElement;
 	saved: string[];
+	/** Simulate the host reporting new disk contents written by another app. */
+	externalChange: (diskText: string) => Promise<string | null>;
 	unmount: () => Promise<void>;
 }
 
@@ -54,6 +56,7 @@ async function mountApp(initialSource: string = INITIAL): Promise<MountedApp> {
 	const createRoot = createRootRef.current;
 	if (!AppC || !createRoot) throw new Error("app not loaded");
 	const saved: string[] = [];
+	let externalHandler: ((diskText: string) => string) | null = null;
 	// happy-dom nodes are cast once here so the helpers below stay in DOM-lib types.
 	const container = window.document.createElement("div") as unknown as HTMLDivElement;
 	(window.document.body as unknown as HTMLElement).appendChild(container);
@@ -69,12 +72,22 @@ async function mountApp(initialSource: string = INITIAL): Promise<MountedApp> {
 					saved.push(text);
 					return Promise.resolve();
 				},
+				onExternalChange: (handler: ((diskText: string) => string) | null) => {
+					externalHandler = handler;
+				},
 			}),
 		);
 	});
 	return {
 		container,
 		saved,
+		externalChange: async (diskText: string) => {
+			let outcome: string | null = null;
+			await act(async () => {
+				outcome = externalHandler ? externalHandler(diskText) : null;
+			});
+			return outcome;
+		},
 		unmount: async () => {
 			await act(async () => {
 				root.unmount();
@@ -381,6 +394,43 @@ describe("tree editing and navigation", () => {
 			await typeSource(app.container, INITIAL);
 			expect(query(app.container, '.data-editor-mode-switch [aria-pressed="true"]').textContent).toBe("Split");
 			expect(app.container.querySelector('input[type="search"]')).not.toBeNull();
+		} finally {
+			await app.unmount();
+		}
+	});
+});
+
+describe("external file changes", () => {
+	test("a clean editor reloads the new disk contents and drops stale undo", async () => {
+		const app = await mountApp();
+		try {
+			expect(await app.externalChange('{"a":9,"b":9}')).toBe("adopted");
+			expect(sourceText(app.container)).toBe('{"a":9,"b":9}');
+			expect(query(app.container, 'button[aria-label="Undo"]').hasAttribute("disabled")).toBe(true);
+			expect(app.container.textContent).not.toContain("changed outside Data Editor");
+		} finally {
+			await app.unmount();
+		}
+	});
+
+	test("unsaved edits are kept and the conflict is reported immediately", async () => {
+		const app = await mountApp();
+		try {
+			await typeSource(app.container, '{"a":1,"b":0}');
+			expect(await app.externalChange('{"theirs":true}')).toBe("kept-draft");
+			expect(sourceText(app.container)).toBe('{"a":1,"b":0}');
+			expect(app.container.textContent).toContain("changed outside Data Editor");
+		} finally {
+			await app.unmount();
+		}
+	});
+
+	test("disk catching up with the draft marks the editor saved", async () => {
+		const app = await mountApp();
+		try {
+			await typeSource(app.container, '{"a":1,"b":0}');
+			expect(await app.externalChange('{"a":1,"b":0}')).toBe("adopted");
+			expect(sourceText(app.container)).toBe('{"a":1,"b":0}');
 		} finally {
 			await app.unmount();
 		}

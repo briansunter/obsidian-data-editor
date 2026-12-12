@@ -68,6 +68,9 @@ function makeHarness(
 	diskByPath: Record<string, string>,
 	overrides?: { read?: (file: { path: string }) => Promise<string> },
 ) {
+	const fireModify = (path: string): void => {
+		for (const handler of handlers) if (handler.event === "modify") handler.callback({ path });
+	};
 	const handlers: VaultHandler[] = [];
 	const offrefs: unknown[] = [];
 	const reads: string[] = [];
@@ -89,6 +92,16 @@ function makeHarness(
 			offrefs.push(ref);
 		},
 		adapter: { read: (path: string) => Promise.resolve(diskByPath[path] ?? "") },
+		// Mirrors Vault.process: read-modify-write, then emit "modify" before
+		// the returned promise settles (the self-save echo).
+		process: (file: { path: string }, fn: (data: string) => string) => {
+			const next = fn(diskByPath[file.path] ?? "");
+			if (next !== diskByPath[file.path]) {
+				diskByPath[file.path] = next;
+				fireModify(file.path);
+			}
+			return Promise.resolve(next);
+		},
 	};
 	const leaf = { app: { vault } };
 	const plugin = {
@@ -99,7 +112,7 @@ function makeHarness(
 		leaf as unknown as WorkspaceLeaf,
 		plugin as unknown as DataEditorPluginType,
 	);
-	return { view, vault, handlers, offrefs, reads };
+	return { view, vault, handlers, offrefs, reads, fireModify };
 }
 
 function tfile(path: string): TFile {
@@ -329,5 +342,87 @@ describe("schema file watching", () => {
 		expect(calls).toBe(4);
 		stop();
 		expect(offrefs.length).toBe(4);
+	});
+});
+
+describe("view reacts to external file changes", () => {
+	async function settle(): Promise<void> {
+		for (let i = 0; i < 5; i++) await Promise.resolve();
+	}
+
+	function registerExternalChange(handler: (diskText: string) => "adopted" | "kept-draft"): string[] {
+		const seen: string[] = [];
+		const register = lastRenderProps()["onExternalChange"] as
+			| ((fn: ((diskText: string) => "adopted" | "kept-draft") | null) => void)
+			| undefined;
+		if (typeof register !== "function") throw new Error("onExternalChange not provided");
+		register((diskText) => {
+			seen.push(diskText);
+			return handler(diskText);
+		});
+		return seen;
+	}
+
+	function save(text: string): Promise<void> {
+		return (lastRenderProps()["onSave"] as (text: string) => Promise<void>)(text);
+	}
+
+	test("an external write is offered to the editor and adopted as the new baseline", async () => {
+		resetSpies();
+		const disk: Record<string, string> = { "note.json": '{"a":1}' };
+		const { view, fireModify } = makeHarness(disk);
+		await view.onLoadFile(tfile("note.json"));
+		const seen = registerExternalChange(() => "adopted");
+		disk["note.json"] = '{"a":2}';
+		fireModify("note.json");
+		await settle();
+		expect(seen).toEqual(['{"a":2}']);
+		// Adopted text is the new baseline, so the next save is not a conflict.
+		await save('{"a":3}');
+		expect(disk["note.json"]).toBe('{"a":3}');
+	});
+
+	test("the editor's own save does not count as an external change", async () => {
+		resetSpies();
+		const disk: Record<string, string> = { "note.json": '{"a":1}' };
+		const { view } = makeHarness(disk);
+		await view.onLoadFile(tfile("note.json"));
+		const seen = registerExternalChange(() => "adopted");
+		await save('{"a":5}');
+		await settle();
+		expect(disk["note.json"]).toBe('{"a":5}');
+		expect(seen).toEqual([]);
+	});
+
+	test("a kept draft never overwrites the external change", async () => {
+		resetSpies();
+		const disk: Record<string, string> = { "note.json": '{"a":1}' };
+		const { view, fireModify } = makeHarness(disk);
+		await view.onLoadFile(tfile("note.json"));
+		const seen = registerExternalChange(() => "kept-draft");
+		disk["note.json"] = '{"theirs":true}';
+		fireModify("note.json");
+		await settle();
+		expect(seen).toEqual(['{"theirs":true}']);
+		let saveError: unknown = null;
+		try {
+			await save('{"mine":true}');
+		} catch (error) {
+			saveError = error;
+		}
+		expect(String(saveError)).toContain("changed outside Data Editor");
+		expect(disk["note.json"]).toBe('{"theirs":true}');
+	});
+
+	test("changes to other files are ignored", async () => {
+		resetSpies();
+		const disk: Record<string, string> = { "note.json": '{"a":1}', "other.json": "{}" };
+		const { view, fireModify } = makeHarness(disk);
+		await view.onLoadFile(tfile("note.json"));
+		const seen = registerExternalChange(() => "adopted");
+		disk["other.json"] = '{"x":1}';
+		fireModify("other.json");
+		await settle();
+		expect(seen).toEqual([]);
 	});
 });

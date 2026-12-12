@@ -5,7 +5,7 @@ import type DataEditorPlugin from "../main";
 import type { DataEditorSettings } from "../settings";
 import { VIEW_TYPE_DATA_EDITOR, detectFormat, type DataFormat } from "./viewTypes";
 import { resolveFileSave } from "./fileConflict";
-import type { CloseResult, PrepareUnloadFn } from "../app/closeOutcome";
+import type { CloseResult, ExternalChangeFn, PrepareUnloadFn } from "../app/closeOutcome";
 import { setRecoveryVaultScope } from "../app/recoveryStore";
 
 export { VIEW_TYPE_DATA_EDITOR } from "./viewTypes";
@@ -15,6 +15,8 @@ interface LoadedDataFile {
 	source: string;
 	baseline: string;
 	format: DataFormat;
+	/** Text of a save in progress, so its own modify event is not mistaken for an external change. */
+	writing: string | null;
 }
 
 export class DataEditorView extends FileView {
@@ -23,6 +25,7 @@ export class DataEditorView extends FileView {
 	private loadedDataFile: LoadedDataFile | null = null;
 	private loadGeneration = 0;
 	private prepareUnload: PrepareUnloadFn | null = null;
+	private externalChange: ExternalChangeFn | null = null;
 
 	constructor(leaf: WorkspaceLeaf, plugin: DataEditorPlugin) {
 		super(leaf);
@@ -32,6 +35,12 @@ export class DataEditorView extends FileView {
 		// name is unavailable (including test fakes).
 		setRecoveryVaultScope(this.resolveVaultScope());
 		this.register(this.plugin.subscribeToSettings((settings) => this.renderCurrentFile(settings)));
+		this.registerEvent(
+			this.app.vault.on("modify", (file) => {
+				const session = this.loadedDataFile;
+				if (session && file.path === session.file.path) void this.syncExternalChange(session);
+			}),
+		);
 	}
 
 	private resolveVaultScope(): string | null {
@@ -96,6 +105,7 @@ export class DataEditorView extends FileView {
 			source: content,
 			baseline: content,
 			format: detectFormat(file.extension),
+			writing: null,
 		};
 
 		const container = this.contentEl;
@@ -137,6 +147,7 @@ export class DataEditorView extends FileView {
 				watchVaultFile={this.watchVaultFile}
 				onSave={(text) => this.saveToDisk(session, text)}
 				onPrepareUnload={this.setPrepareUnload}
+				onExternalChange={this.setExternalChange}
 			/>,
 		);
 	}
@@ -149,15 +160,46 @@ export class DataEditorView extends FileView {
 	}
 
 	private async saveToDisk(session: LoadedDataFile, content: string): Promise<void> {
-		await this.app.vault.process(session.file, (currentDiskSource) => {
-			const resolution = resolveFileSave(session.baseline, currentDiskSource, content);
-			return resolution === "write" ? content : currentDiskSource;
-		});
-		session.baseline = content;
+		session.writing = content;
+		try {
+			await this.app.vault.process(session.file, (currentDiskSource) => {
+				const resolution = resolveFileSave(session.baseline, currentDiskSource, content);
+				return resolution === "write" ? content : currentDiskSource;
+			});
+			session.baseline = content;
+		} finally {
+			if (session.writing === content) session.writing = null;
+		}
+	}
+
+	/**
+	 * React to the open file changing on disk. Our own saves are ignored;
+	 * anything else is offered to the editor, which reloads when clean and
+	 * keeps (and flags) unsaved edits otherwise.
+	 */
+	private async syncExternalChange(session: LoadedDataFile): Promise<void> {
+		let diskText: string;
+		try {
+			diskText = await this.app.vault.read(session.file);
+		} catch {
+			return;
+		}
+		if (session !== this.loadedDataFile) return;
+		if (diskText === session.baseline || diskText === session.writing) return;
+		const handler = this.externalChange;
+		if (!handler) return;
+		// Only the save baseline moves: `session.source` is the mount-time
+		// initialSource, and changing it would reset the editor on the next
+		// settings render.
+		if (handler(diskText) === "adopted") session.baseline = diskText;
 	}
 
 	private setPrepareUnload = (prepare: PrepareUnloadFn | null): void => {
 		this.prepareUnload = prepare;
+	};
+
+	private setExternalChange = (handler: ExternalChangeFn | null): void => {
+		this.externalChange = handler;
 	};
 
 	private async prepareCurrentSessionForUnload(): Promise<CloseResult | null> {
