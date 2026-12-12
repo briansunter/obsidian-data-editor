@@ -5,13 +5,15 @@ import { parseLosslessNumber } from "../model/numericFidelity";
 interface ScalarEditorProps {
 	valueType: ValueType;
 	value: unknown;
+	/** Exact source spelling to edit instead of the decoded value (JSON numbers). */
+	initialText?: string;
 	onCommit: (next: unknown) => void;
 	onCancel: () => void;
 }
 
-export default function ScalarEditor({ valueType, value, onCommit, onCancel }: ScalarEditorProps) {
+export default function ScalarEditor({ valueType, value, initialText, onCommit, onCancel }: ScalarEditorProps) {
 	const inputRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
-	const [draft, setDraft] = useState(() => formatInitial(value, valueType));
+	const [draft, setDraft] = useState(() => initialText ?? formatInitial(value, valueType));
 	const [error, setError] = useState<string | null>(null);
 	const composingRef = useRef(false);
 	const errorId = useId();
@@ -24,6 +26,11 @@ export default function ScalarEditor({ valueType, value, onCommit, onCancel }: S
 	}, []);
 
 	function commit() {
+		// An untouched literal (e.g. 9007199254740993 or 1e400) is kept as written.
+		if (initialText !== undefined && draft === initialText) {
+			onCancel();
+			return;
+		}
 		let next: unknown = draft;
 		if (valueType === "number") {
 			try {

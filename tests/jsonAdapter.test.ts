@@ -54,15 +54,13 @@ describe("jsonAdapter.parse", () => {
 		expect(r.diagnostics[0]?.source).toBe("parser");
 	});
 
-	test("keeps overflowing number literals source-only instead of reporting invalid JSON", () => {
-		// 1e400 is valid RFC 8259 JSON that parses to Infinity. It must stay
-		// saveable in source mode, while tree edits stay refused.
+	test("overflowing number literals parse and stay tree-editable", () => {
+		// 1e400 is valid RFC 8259 JSON that decodes to Infinity; the literal
+		// itself is kept by every tree edit that doesn't target it.
 		const r = jsonAdapter.parse('{"value":1e400}');
 		expect(r.ok).toBe(true);
-		expect(r.document?.treeSupported).toBe(false);
-		expect(r.diagnostics[0]?.severity).toBe("warning");
-		expect(r.diagnostics[0]?.message).toContain("1e400");
-		expect(jsonAdapter.parse("-1e400").document?.treeSupported).toBe(false);
+		expect(r.document?.treeSupported ?? true).not.toBe(false);
+		expect(jsonAdapter.parse("-1e400").ok).toBe(true);
 	});
 
 	test("accepts negative zero as JSON-semantic zero", () => {
@@ -108,9 +106,9 @@ describe("jsonAdapter.serialize", () => {
 		expect(() => jsonAdapter.serialize(doc, opts)).toThrow("non-finite numbers");
 	});
 
-	test("serializes negative zero as JSON-semantic zero", () => {
+	test("Format keeps the negative zero literal as written", () => {
 		const r = jsonAdapter.serialize(parse("-0"), opts);
-		expect(r.text).toBe("0");
+		expect(r.text).toBe("-0");
 	});
 
 	test("sorts keys deeply when jsonSortKeysOnFormat is true", () => {
@@ -844,103 +842,121 @@ describe("jsonAdapter round-trip", () => {
 	});
 });
 
-describe("jsonAdapter integer-like key order", () => {
-	const keysOf = (doc: ParsedDocument): string[] => Object.keys(doc.value as object);
+describe("jsonAdapter order-preserving round trips", () => {
+	const fmt = { jsonIndent: 2, jsonTrailingNewline: false } as const;
+	const key = (...keys: Array<string | number>): DataPath =>
+		segs(...keys.map((k) => (typeof k === "number" ? { type: "index" as const, index: k } : { type: "key" as const, key: k })));
+	function edit(source: string, op: Parameters<typeof jsonAdapter.applyOperation>[1]): string {
+		const doc = parse(source);
+		expect(doc.treeSupported ?? true).not.toBe(false);
+		const r = jsonAdapter.applyOperation(doc, op);
+		if (!r.ok) throw new Error(r.reason);
+		const text = jsonAdapter.serialize(r.document, fmt).text;
+		expect(jsonAdapter.parse(text).ok).toBe(true);
+		return text;
+	}
+	const rows = (source: string): string[] =>
+		jsonAdapter
+			.buildTree(parse(source), () => true)
+			.slice(1)
+			.map((row) => row.key ?? String(row.index));
 
-	test("source whose integer-like keys a JS object would reorder is source-only", () => {
-		const r = jsonAdapter.parse('{"b":1,"10":2,"a":3}');
-		expect(r.ok).toBe(true);
-		expect(r.document?.treeSupported).toBe(false);
-		expect(r.diagnostics.some((d) => d.message.includes('"10"'))).toBe(true);
-		const edit = jsonAdapter.applyOperation(r.document as ParsedDocument, {
-			type: "set-value",
-			path: segs({ type: "key", key: "a" }),
-			value: 4,
-		});
-		expect(edit.ok).toBe(false);
-		expect(() => jsonAdapter.serialize(r.document as ParsedDocument, opts)).toThrow("source-only");
+	test('{"b":1,"10":2} keeps its key order in the tree and on edit', () => {
+		expect(rows('{"b":1,"10":2}')).toEqual(["b", "10"]);
+		expect(edit('{"b":1,"10":2}', { type: "set-value", path: key("b"), value: 3 })).toBe('{"b":3,"10":2}');
+		expect(edit('{"b":1,"10":2}', { type: "set-value", path: key("10"), value: 3 })).toBe('{"b":1,"10":3}');
 	});
 
-	test("nested objects are checked too", () => {
-		expect(jsonAdapter.parse('{"x":{"z":1,"2":2}}').document?.treeSupported).toBe(false);
-		expect(jsonAdapter.parse('[{"z":1,"2":2}]').document?.treeSupported).toBe(false);
-	});
-
-	test("integer-like keys already in enumeration order stay tree-editable and round-trip", () => {
-		const doc = parse('{"200":"ok","404":"missing","note":"x"}');
-		expect(doc.treeSupported).toBeUndefined();
-		const r = jsonAdapter.applyOperation(doc, {
-			type: "set-value",
-			path: segs({ type: "key", key: "note" }),
-			value: "y",
-		});
-		expect(r.ok).toBe(true);
-		expect(jsonAdapter.serialize(r.document, opts).text).toBe(
-			'{\n  "200": "ok",\n  "404": "missing",\n  "note": "y"\n}',
+	test("untouched formatting survives an edit", () => {
+		const src = '{\n    "b": 1,\n    "10":   [1,2],\n    "a": {"x": true}\n}\n';
+		expect(edit(src, { type: "set-value", path: key("a", "x"), value: false })).toBe(
+			'{\n    "b": 1,\n    "10":   [1,2],\n    "a": {"x": false}\n}\n',
 		);
 	});
 
-	test("non-canonical numeric strings are ordinary keys", () => {
-		for (const source of ['{"b":1,"01":2}', '{"b":1,"-1":2}', '{"b":1,"1.5":2}', '{"b":1,"4294967295":2}']) {
-			expect(jsonAdapter.parse(source).document?.treeSupported).toBeUndefined();
-		}
+	test("nested objects keep order through rename, insert, delete, duplicate and move", () => {
+		const src = '{\n  "outer": {\n    "z": 1,\n    "2": 2,\n    "1": 3\n  }\n}';
+		expect(edit(src, { type: "rename-key", path: key("outer", "z"), nextKey: "9" })).toBe(
+			'{\n  "outer": {\n    "9": 1,\n    "2": 2,\n    "1": 3\n  }\n}',
+		);
+		expect(
+			edit(src, { type: "insert-child", parentPath: key("outer"), position: "after", referencePath: key("outer", "z"), key: "0", value: { k: [1] } }),
+		).toBe('{\n  "outer": {\n    "z": 1,\n    "0": {\n      "k": [\n        1\n      ]\n    },\n    "2": 2,\n    "1": 3\n  }\n}');
+		expect(edit(src, { type: "delete-node", path: key("outer", "2") })).toBe(
+			'{\n  "outer": {\n    "z": 1,\n    "1": 3\n  }\n}',
+		);
+		expect(edit(src, { type: "delete-node", path: key("outer", "1") })).toBe(
+			'{\n  "outer": {\n    "z": 1,\n    "2": 2\n  }\n}',
+		);
+		expect(edit(src, { type: "duplicate-node", path: key("outer", "2") })).toBe(
+			'{\n  "outer": {\n    "z": 1,\n    "2": 2,\n    "2_copy": 2,\n    "1": 3\n  }\n}',
+		);
+		expect(edit(src, { type: "move-node", path: key("outer", "1"), direction: "up" })).toBe(
+			'{\n  "outer": {\n    "z": 1,\n    "1": 3,\n    "2": 2\n  }\n}',
+		);
+		expect(edit(src, { type: "insert-child", parentPath: key("outer"), position: "child-end", key: "5", value: null })).toBe(
+			'{\n  "outer": {\n    "z": 1,\n    "2": 2,\n    "1": 3,\n    "5": null\n  }\n}',
+		);
 	});
 
-	test("renaming a key to an integer-like key that would move is refused", () => {
-		const doc = parse('{"a":1,"b":2}');
-		const r = jsonAdapter.applyOperation(doc, {
-			type: "rename-key",
-			path: segs({ type: "key", key: "b" }),
-			nextKey: "5",
-		});
+	test("arrays splice items without reformatting siblings", () => {
+		const src = '[1, {"b":1,"0":2}, 3]';
+		expect(edit(src, { type: "insert-child", parentPath: root(), position: "child-start", value: "x" })).toBe(
+			'["x", 1, {"b":1,"0":2}, 3]',
+		);
+		expect(edit(src, { type: "insert-child", parentPath: root(), position: "child-end", value: 4 })).toBe(
+			'[1, {"b":1,"0":2}, 3, 4]',
+		);
+		expect(edit(src, { type: "delete-node", path: key(0) })).toBe('[{"b":1,"0":2}, 3]');
+		expect(edit(src, { type: "move-node", path: key(2), direction: "up" })).toBe('[1, 3, {"b":1,"0":2}]');
+		expect(edit(src, { type: "duplicate-node", path: key(1) })).toBe('[1, {"b":1,"0":2}, {"b":1,"0":2}, 3]');
+		expect(edit("[]", { type: "insert-child", parentPath: root(), position: "child-end", value: 1 })).toBe("[\n  1\n]");
+		expect(edit('{"a":[]}', { type: "insert-child", parentPath: key("a"), position: "child-end", value: 1 })).toBe('{"a":[1]}');
+		expect(edit("[\n  1\n]", { type: "delete-node", path: key(0) })).toBe("[]");
+	});
+
+	test("number precision: unsafe, long-decimal and exponent literals survive", () => {
+		const src = '{"big":9007199254740993,"pi":3.14159265358979323846,"e":1E+2,"n":0}';
+		expect(edit(src, { type: "set-value", path: key("n"), value: 1 })).toBe(
+			'{"big":9007199254740993,"pi":3.14159265358979323846,"e":1E+2,"n":1}',
+		);
+		expect(rows(src)).toEqual(["big", "pi", "e", "n"]);
+		const previews = jsonAdapter.buildTree(parse(src), () => true).map((row) => row.valuePreview);
+		expect(previews).toContain("9007199254740993");
+		const toString = jsonAdapter.applyOperation(parse(src), { type: "convert-node", path: key("big"), nextType: "string" });
+		expect(jsonAdapter.serialize(toString.document, fmt).text).toContain('"big":"9007199254740993"');
+	});
+
+	test("1e400 is kept through unrelated edits and refused as a new value", () => {
+		expect(edit('{"huge":1e400,"n":0}', { type: "set-value", path: key("n"), value: 2 })).toBe('{"huge":1e400,"n":2}');
+		const r = jsonAdapter.applyOperation(parse('{"n":0}'), { type: "set-value", path: key("n"), value: Infinity });
 		expect(r.ok).toBe(false);
-		expect(r.reason).toContain('"5"');
-		expect(keysOf(r.document)).toEqual(["a", "b"]);
 	});
 
-	test("renaming to an integer-like key that stays in place succeeds", () => {
-		const doc = parse('{"a":1,"b":2}');
-		const r = jsonAdapter.applyOperation(doc, {
-			type: "rename-key",
-			path: segs({ type: "key", key: "a" }),
-			nextKey: "5",
-		});
-		expect(r.ok).toBe(true);
-		expect(keysOf(r.document)).toEqual(["5", "b"]);
+	test("unicode escapes in untouched keys and strings are kept", () => {
+		const src = '{"caf\\u00e9":"\\u2603","b":1}';
+		expect(edit(src, { type: "set-value", path: key("b"), value: 2 })).toBe('{"caf\\u00e9":"\\u2603","b":2}');
+		expect(rows(src)).toEqual(["café", "b"]);
+		// Re-committing the same decoded string keeps the escape spelling.
+		expect(edit(src, { type: "set-value", path: key("café"), value: "☃" })).toBe(src);
+		expect(edit(src, { type: "set-value", path: key("café"), value: "é" })).toBe('{"caf\\u00e9":"é","b":1}');
 	});
 
-	test("moving integer-like keys past each other is refused instead of a silent no-op", () => {
-		const doc = parse('{"1":"a","2":"b","c":3}');
-		const r = jsonAdapter.applyOperation(doc, {
-			type: "move-node",
-			path: segs({ type: "key", key: "2" }),
-			direction: "up",
-		});
-		expect(r.ok).toBe(false);
-		expect(keysOf(r.document)).toEqual(["1", "2", "c"]);
+	test("Format reformats but keeps integer-key order and literals; sorting is lexical", () => {
+		const doc = parse('{"b":1,"10":9007199254740993}');
+		expect(jsonAdapter.serialize(doc, fmt).text).toBe('{\n  "b": 1,\n  "10": 9007199254740993\n}');
+		expect(jsonAdapter.serialize(doc, { ...fmt, jsonSortKeysOnFormat: true }).text).toBe(
+			'{\n  "10": 9007199254740993,\n  "b": 1\n}',
+		);
 	});
 
-	test("duplicating an integer-like key keeps existing keys in order", () => {
-		const doc = parse('{"0":"a","1":"b"}');
-		const r = jsonAdapter.applyOperation(doc, {
-			type: "duplicate-node",
-			path: segs({ type: "key", key: "0" }),
-		});
-		expect(r.ok).toBe(true);
-		expect(keysOf(r.document)).toEqual(["0", "1", "0_copy"]);
-	});
-
-	test("inserting an integer-like key keeps existing keys in order", () => {
+	test("trailing newline setting is honored on edit", () => {
 		const doc = parse('{"a":1}');
-		const r = jsonAdapter.applyOperation(doc, {
-			type: "insert-child",
-			parentPath: root(),
-			position: "child-end",
-			key: "7",
-			value: true,
-		});
-		expect(r.ok).toBe(true);
-		expect(keysOf(r.document)).toEqual(["7", "a"]);
-		expect(jsonAdapter.parse(jsonAdapter.serialize(r.document, opts).text).document?.treeSupported).toBeUndefined();
+		const r = jsonAdapter.applyOperation(doc, { type: "set-value", path: key("a"), value: 2 });
+		expect(jsonAdapter.serialize(r.document, { ...fmt, jsonTrailingNewline: true }).text).toBe('{"a":2}\n');
+	});
+
+	test("duplicate keys remain source-only", () => {
+		expect(jsonAdapter.parse('{"a":1,"a":2}').document?.treeSupported).toBe(false);
 	});
 });

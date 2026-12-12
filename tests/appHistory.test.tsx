@@ -185,7 +185,9 @@ describe("single shared editing history through the DOM", () => {
 			await treeEditScalar(app.container, 0, "1");
 			const afterTreeEdit = sourceText(app.container);
 			expect(afterTreeEdit).not.toBe(INITIAL);
-			expect(afterTreeEdit).toContain('"a": 1');
+			// Tree edits splice the source: untouched formatting stays compact
+			// (the default "trailing newline" setting adds the final newline).
+			expect(afterTreeEdit).toBe('{"a":1,"b":0}\n');
 
 			await typeSource(app.container, '{"a": 1, "b": 2}');
 			expect(sourceText(app.container)).toBe('{"a": 1, "b": 2}');

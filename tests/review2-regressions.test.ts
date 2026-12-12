@@ -265,9 +265,19 @@ describe("recovery store durability", () => {
 // --- P1: numeric fidelity across parsing, conversion, input ------------------
 
 describe("numeric fidelity policy", () => {
-	test("nonzero subnormal rounding is source-only", () => {
-		expect(jsonAdapter.parse('{"value":3e-324,"other":0}').document?.treeSupported).toBe(false);
-		expect(jsonAdapter.parse('{"value":9e-324,"other":0}').document?.treeSupported).toBe(false);
+	test("nonzero subnormal literals stay tree-editable and are never rewritten", () => {
+		for (const literal of ["3e-324", "9e-324"]) {
+			const doc = jsonAdapter.parse(`{"value":${literal},"other":0}`).document;
+			expect(doc?.treeSupported ?? true).not.toBe(false);
+			const r = jsonAdapter.applyOperation(doc!, {
+				type: "set-value",
+				path: { format: "json", segments: [{ type: "key", key: "other" }] },
+				value: 1,
+			});
+			expect(jsonAdapter.serialize(r.document, { jsonIndent: 2, jsonTrailingNewline: false }).text).toBe(
+				`{"value":${literal},"other":1}`,
+			);
+		}
 	});
 
 	test("ordinary and formatting-only literals stay tree-editable", () => {

@@ -20,27 +20,42 @@ function ykey(key: string) {
 }
 
 describe("P1: JSON numeric fidelity", () => {
-	test("unsafe integer is source-only and tree edits are refused", () => {
-		const src = '{"value":9007199254740993,"other":0}';
+	function editOther(src: string): string {
 		const parsed = jsonAdapter.parse(src);
 		expect(parsed.ok).toBe(true);
-		expect(parsed.document?.treeSupported).toBe(false);
+		expect(parsed.document?.treeSupported ?? true).not.toBe(false);
 		const op = jsonAdapter.applyOperation(parsed.document!, {
 			type: "set-value",
 			path: { format: "json", segments: [{ type: "key", key: "other" }] },
 			value: 1,
 		});
-		expect(op.ok).toBe(false);
+		expect(op.ok).toBe(true);
+		return jsonAdapter.serialize(op.document, opts).text;
+	}
+
+	test("unsafe integer stays tree-editable and an unrelated edit keeps its literal", () => {
+		expect(editOther('{"value":9007199254740993,"other":0}')).toBe('{"value":9007199254740993,"other":1}');
 	});
 
-	test("underflowing exponent is source-only", () => {
-		const parsed = jsonAdapter.parse('{"v":1e-400}');
-		expect(parsed.document?.treeSupported).toBe(false);
+	test("underflowing exponent keeps its literal", () => {
+		expect(editOther('{"v":1e-400,"other":0}')).toBe('{"v":1e-400,"other":1}');
 	});
 
-	test("high-precision decimal is source-only", () => {
-		const parsed = jsonAdapter.parse('{"v":0.123456789012345678901}');
-		expect(parsed.document?.treeSupported).toBe(false);
+	test("high-precision decimal keeps its literal", () => {
+		expect(editOther('{"v":0.123456789012345678901,"other":0}')).toBe(
+			'{"v":0.123456789012345678901,"other":1}',
+		);
+	});
+
+	test("re-committing the rounded value of an unsafe literal leaves it unchanged", () => {
+		const parsed = jsonAdapter.parse('{"value":9007199254740993}');
+		const op = jsonAdapter.applyOperation(parsed.document!, {
+			type: "set-value",
+			path: { format: "json", segments: [{ type: "key", key: "value" }] },
+			value: 9007199254740992,
+		});
+		expect(op.ok).toBe(true);
+		expect(jsonAdapter.serialize(op.document, opts).text).toBe('{"value":9007199254740993}');
 	});
 
 	test("ordinary numbers stay tree-editable", () => {

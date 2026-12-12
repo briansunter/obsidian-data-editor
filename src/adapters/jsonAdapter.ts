@@ -7,7 +7,7 @@ import type {
 	SerializeResult,
 } from "./DataDocumentAdapter";
 import type { TreeNode } from "../model/tree";
-import { buildTreeRows, classifyValue, type TreeExpansion } from "../model/tree";
+import { classifyValue, type TreeExpansion } from "../model/tree";
 import {
 	pathLast,
 	pathParent,
@@ -21,11 +21,29 @@ import {
 	type StructuredValue,
 } from "../model/operations";
 import {
+	applyTextEdits,
+	buildJsonCstTree,
+	deleteSlot,
+	findCstNode,
+	formatJsonCst,
+	insertSlot,
+	lineIndent,
+	memberSeparator,
+	nodeText,
+	nodeValue,
+	parseJsonCst,
+	renderValue,
+	slotsOf,
+	swapSlots,
+	type CstNode,
+	type JsonCst,
+	type TextEdit,
+} from "./jsonCst";
+import {
 	createDiagnostic,
 	type NodeDiagnostic,
 	type SourceLocation,
 } from "../model/diagnostics";
-import { isStableNumberToken } from "../model/numericFidelity";
 
 function jsonErrorLocation(message: string, source: string): SourceLocation | undefined {
 	// V8 messages: "Unexpected token } in JSON at position 42 (line 3 column 5)"
@@ -88,216 +106,6 @@ function assertFiniteJsonNumbers(value: unknown, label: string): void {
 	if (hasNonFiniteNumber(value)) throw new Error(`${label} cannot contain non-finite numbers`);
 }
 
-interface JsonStructuralIssue {
-	unsafeNumbers: string[];
-	duplicateKeys: string[];
-	/** Integer-like keys whose source position JS object enumeration cannot keep. */
-	reorderedKeys: string[];
-}
-
-/** Sticky so number scanning never copies the remaining source. */
-const NUMBER_TOKEN = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
-
-/** Largest array index; JS enumerates such keys first, in ascending numeric order. */
-const MAX_ARRAY_INDEX = 4294967294;
-
-/** True when a JS object would enumerate `key` as an array index. */
-export function isArrayIndexKey(key: string): boolean {
-	return /^(?:0|[1-9]\d{0,9})$/.test(key) && Number(key) <= MAX_ARRAY_INDEX;
-}
-
-/** The order in which a plain JS object holding these keys enumerates them. */
-function enumerationOrder(keys: readonly string[]): string[] {
-	const indexKeys = keys.filter(isArrayIndexKey).sort((a, b) => Number(a) - Number(b));
-	return [...indexKeys, ...keys.filter((key) => !isArrayIndexKey(key))];
-}
-
-/**
- * First key whose position differs between the intended order and the order
- * a plain JS object would enumerate it in, or null when they agree.
- */
-export function firstReorderedKey(keys: readonly string[]): string | null {
-	const enumerated = enumerationOrder(keys);
-	for (let index = 0; index < keys.length; index++) {
-		if (keys[index] !== enumerated[index]) {
-			// Report the integer-like key that is responsible for the move.
-			const intended = keys[index];
-			const actual = enumerated[index];
-			if (intended !== undefined && isArrayIndexKey(intended)) return intended;
-			return actual ?? intended ?? null;
-		}
-	}
-	return null;
-}
-
-/**
- * Loss check on a raw JSON number lexeme: unsafe when the exact decimal
- * value it denotes differs from the exact decimal value serialization
- * would emit. This catches unsafe integers, over-precise decimals,
- * underflow to zero, and nonzero subnormal rounding (e.g. `3e-324` →
- * `5e-324`) with no false positives for ordinary literals like `0.1`.
- */
-function isLossyNumberToken(token: string): boolean {
-	return !isStableNumberToken(token);
-}
-
-/**
- * Minimal JSON scanner that records raw number lexemes and duplicate object
- * members (after escape decoding) without relying on the already-rounded
- * output of JSON.parse. Returns null when the source is not valid JSON.
- */
-function scanJsonStructuralIssues(source: string): JsonStructuralIssue | null {
-	const unsafeNumbers: string[] = [];
-	const duplicateKeys: string[] = [];
-	const reorderedKeys: string[] = [];
-	let pos = 0;
-	const len = source.length;
-
-	function skipWs(): void {
-		while (pos < len) {
-			const c = source.charCodeAt(pos);
-			if (c === 32 || c === 9 || c === 10 || c === 13) pos += 1;
-			else break;
-		}
-	}
-
-	function parseStringRaw(): string | null {
-		if (source[pos] !== '"') return null;
-		let i = pos + 1;
-		while (i < len) {
-			const ch = source[i];
-			if (ch === "\\") {
-				i += 2;
-				continue;
-			}
-			if (ch === '"') {
-				const raw = source.slice(pos, i + 1);
-				pos = i + 1;
-				return raw;
-			}
-			if (ch === "\n" || ch === "\r") return null;
-			i += 1;
-		}
-		return null;
-	}
-
-	function parseNumberToken(): string | null {
-		NUMBER_TOKEN.lastIndex = pos;
-		const m = NUMBER_TOKEN.exec(source);
-		if (!m) return null;
-		pos += m[0].length;
-		return m[0];
-	}
-
-	function parseValue(): boolean {
-		skipWs();
-		if (pos >= len) return false;
-		const ch = source[pos];
-		if (ch === '"') {
-			return parseStringRaw() !== null;
-		}
-		if (ch === "{" || ch === "[") {
-			return ch === "{" ? parseObject() : parseArray();
-		}
-		if (ch === "t") {
-			if (source.startsWith("true", pos)) {
-				pos += 4;
-				return true;
-			}
-			return false;
-		}
-		if (ch === "f") {
-			if (source.startsWith("false", pos)) {
-				pos += 5;
-				return true;
-			}
-			return false;
-		}
-		if (ch === "n") {
-			if (source.startsWith("null", pos)) {
-				pos += 4;
-				return true;
-			}
-			return false;
-		}
-		const token = parseNumberToken();
-		if (token !== null) {
-			if (isLossyNumberToken(token) && !unsafeNumbers.includes(token)) unsafeNumbers.push(token);
-			return true;
-		}
-		return false;
-	}
-
-	function parseObject(): boolean {
-		// Assumes current char is '{'.
-		pos += 1;
-		const seen = new Set<string>();
-		const order: string[] = [];
-		skipWs();
-		if (source[pos] === "}") {
-			pos += 1;
-			return true;
-		}
-		while (true) {
-			skipWs();
-			const raw = parseStringRaw();
-			if (raw === null) return false;
-			let key: string;
-			try {
-				key = JSON.parse(raw) as string;
-			} catch {
-				return false;
-			}
-			if (seen.has(key) && !duplicateKeys.includes(key)) duplicateKeys.push(key);
-			else if (!seen.has(key)) order.push(key);
-			seen.add(key);
-			skipWs();
-			if (source[pos] !== ":") return false;
-			pos += 1;
-			if (!parseValue()) return false;
-			skipWs();
-			if (source[pos] === ",") {
-				pos += 1;
-				continue;
-			}
-			if (source[pos] === "}") {
-				pos += 1;
-				const moved = firstReorderedKey(order);
-				if (moved !== null && !reorderedKeys.includes(moved)) reorderedKeys.push(moved);
-				return true;
-			}
-			return false;
-		}
-	}
-
-	function parseArray(): boolean {
-		pos += 1;
-		skipWs();
-		if (source[pos] === "]") {
-			pos += 1;
-			return true;
-		}
-		while (true) {
-			if (!parseValue()) return false;
-			skipWs();
-			if (source[pos] === ",") {
-				pos += 1;
-				continue;
-			}
-			if (source[pos] === "]") {
-				pos += 1;
-				return true;
-			}
-			return false;
-		}
-	}
-
-	skipWs();
-	if (!parseValue()) return null;
-	skipWs();
-	if (pos !== len) return null;
-	return { unsafeNumbers, duplicateKeys, reorderedKeys };
-}
 
 function setOwnJsonProperty(object: Record<string, unknown>, key: string, value: unknown): void {
 	Object.defineProperty(object, key, {
@@ -309,28 +117,13 @@ function setOwnJsonProperty(object: Record<string, unknown>, key: string, value:
 }
 
 /**
- * Build an object whose members serialize in exactly the given order.
- * Plain JS objects always enumerate integer-like keys ("0", "404") first,
- * so an order that would put one elsewhere is refused instead of being
- * silently rewritten on save.
+ * Build a plain object from entries. Its enumeration order is irrelevant:
+ * the value only checks and describes an edit, while the saved text is
+ * produced by splicing the original source (see jsonCst.ts).
  */
-function rebuildJsonObject(
-	entries: Iterable<readonly [string, unknown]>,
-	addedKey?: string,
-): Record<string, unknown> {
-	const list = [...entries];
-	// A newly added key may land elsewhere (the tree shows where), but the
-	// keys that already exist must keep their relative order.
-	const moved = firstReorderedKey(
-		list.map(([key]) => key).filter((key) => addedKey === undefined || key !== addedKey),
-	);
-	if (moved !== null) {
-		throw new Error(
-			`Key ${JSON.stringify(moved)} cannot keep this position: JSON objects here always write integer-like keys first, in numeric order. Use source mode to arrange these keys by hand.`,
-		);
-	}
+function rebuildJsonObject(entries: Iterable<readonly [string, unknown]>): Record<string, unknown> {
 	const out: Record<string, unknown> = {};
-	for (const [key, value] of list) setOwnJsonProperty(out, key, value);
+	for (const [key, value] of entries) setOwnJsonProperty(out, key, value);
 	return out;
 }
 
@@ -430,16 +223,182 @@ function reorderObjectKey(obj: Record<string, unknown>, oldKey: string, newKey: 
 	return rebuildJsonObject(entries);
 }
 
-function sortKeysDeep(value: unknown): unknown {
-	if (Array.isArray(value)) return value.map(sortKeysDeep);
-	if (value !== null && typeof value === "object") {
-		const out: Record<string, unknown> = {};
-		for (const k of Object.keys(value).sort()) {
-			setOwnJsonProperty(out, k, sortKeysDeep((value as Record<string, unknown>)[k]));
-		}
-		return out;
+/** Adapter state carried in `ParsedDocument.raw`. */
+interface JsonState {
+	cst: JsonCst;
+	/** True once a tree edit produced this text (serialize returns it as is). */
+	edited: boolean;
+	/** The edit created the whole document from blank source. */
+	generatedRoot?: boolean;
+}
+
+function getJsonState(document: ParsedDocument): JsonState {
+	const raw = document.raw as JsonState | undefined;
+	if (raw && typeof raw === "object" && "cst" in raw) return raw;
+	// Documents built by hand (tests, older callers): derive a CST from the value.
+	assertFiniteJsonNumbers(document.value, "JSON document");
+	const source = document.value === undefined ? "" : JSON.stringify(document.value, null, 2);
+	return { cst: parseJsonCst(source ?? ""), edited: false };
+}
+
+/** Indentation unit used by the document itself, for new nested content. */
+function detectIndentUnit(source: string): string {
+	const m = /\n([ \t]+)\S/.exec(source);
+	if (!m || !m[1]) return "  ";
+	return m[1].startsWith("\t") ? "\t" : m[1];
+}
+
+function indentUnitOf(options: SerializeOptions): string {
+	return options.jsonIndent === "tab" ? "\t" : " ".repeat(options.jsonIndent ?? 2);
+}
+
+function jsonValuesEqual(a: unknown, b: unknown): boolean {
+	if (a === b) return true;
+	if (typeof a === "number" && typeof b === "number") return Number.isNaN(a) && Number.isNaN(b);
+	if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+	if (Array.isArray(a) !== Array.isArray(b)) return false;
+	if (Array.isArray(a) && Array.isArray(b)) {
+		return a.length === b.length && a.every((item, index) => jsonValuesEqual(item, b[index]));
 	}
-	return value;
+	const ak = Object.keys(a);
+	const bk = Object.keys(b);
+	if (ak.length !== bk.length) return false;
+	return ak.every(
+		(key) =>
+			Object.prototype.hasOwnProperty.call(b, key) &&
+			jsonValuesEqual((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key]),
+	);
+}
+
+function requireNode(cst: JsonCst, path: DataPath, label: string): CstNode {
+	const node = findCstNode(cst, path);
+	if (!node) throw new Error(`${label} does not exist`);
+	return node;
+}
+
+function slotIndex(container: CstNode, segment: DataPathSegment | null | undefined): number {
+	if (!segment) return -1;
+	if (container.type === "object" && segment.type === "key") {
+		return container.members.findIndex((member) => member.key === segment.key);
+	}
+	if (container.type === "array" && segment.type === "index") {
+		return segment.index < container.items.length ? segment.index : -1;
+	}
+	return -1;
+}
+
+function requireSlots(cst: JsonCst, path: DataPath, label: string) {
+	const slots = slotsOf(requireNode(cst, path, label));
+	if (!slots) throw new Error(`${label} is not an object or array`);
+	return slots;
+}
+
+/** Replace one value's text, keeping it when the value is unchanged. */
+function setValueEdit(cst: JsonCst, node: CstNode, value: unknown, indentUnit: string): TextEdit | null {
+	if (node.type !== "object" && node.type !== "array" && jsonValuesEqual(nodeValue(cst, node), value)) {
+		// Same value: keep the literal (number spelling, string escapes).
+		return null;
+	}
+	const multiline = cst.source.includes("\n");
+	return {
+		offset: node.offset,
+		length: node.end - node.offset,
+		text: renderValue(value, multiline, lineIndent(cst.source, node.offset), indentUnit),
+	};
+}
+
+/**
+ * Turn an Operation into text edits on the original source. `baseValue` is
+ * the decoded document, used only to name duplicated keys consistently
+ * with the value-level operation.
+ */
+function operationEdits(cst: JsonCst, baseValue: unknown, op: DataOperation, indentUnit: string): TextEdit[] {
+	switch (op.type) {
+		case "set-value": {
+			const node = requireNode(cst, op.path, "Set-value path");
+			const edit = setValueEdit(cst, node, op.value, indentUnit);
+			return edit ? [edit] : [];
+		}
+		case "convert-node": {
+			throw new Error("convert-node must be resolved to set-value before splicing");
+		}
+		case "rename-key": {
+			const last = pathLast(op.path);
+			const parentPath = pathParent(op.path);
+			if (!last || last.type !== "key" || !parentPath) throw new Error("Cannot rename a non-object key");
+			const parent = requireNode(cst, parentPath, "Rename parent");
+			if (parent.type !== "object") throw new Error("Parent is not an object");
+			const member = parent.members.find((m) => m.key === last.key);
+			if (!member) throw new Error("Rename path does not exist");
+			if (op.nextKey === last.key) return [];
+			return [{ offset: member.keyOffset, length: member.keyEnd - member.keyOffset, text: JSON.stringify(op.nextKey) }];
+		}
+		case "insert-child": {
+			const target = requireSlots(cst, op.parentPath, "Insert parent path");
+			const n = target.slots.length;
+			let index = op.position === "child-start" ? 0 : n;
+			if (op.position === "before" || op.position === "after") {
+				const ref = op.referencePath ? slotIndex(target.container, pathLast(op.referencePath)) : -1;
+				if (ref < 0) throw new Error("Insert reference path does not exist");
+				index = op.position === "before" ? ref : ref + 1;
+			}
+			const container = target.container;
+			if (container.type === "object") {
+				if (op.key === undefined) throw new Error("Object insert requires a key");
+				const key = op.key;
+				const separator = memberSeparator(cst, container);
+				return [
+					insertSlot(cst, target, index, indentUnit, (multiline, memberIndent) =>
+						`${JSON.stringify(key)}${separator}${renderValue(op.value, multiline, memberIndent, indentUnit)}`,
+					),
+				];
+			}
+			return [
+				insertSlot(cst, target, index, indentUnit, (multiline, memberIndent) =>
+					renderValue(op.value, multiline, memberIndent, indentUnit),
+				),
+			];
+		}
+		case "delete-node": {
+			const parentPath = pathParent(op.path);
+			if (!parentPath) throw new Error("Cannot delete root");
+			const target = requireSlots(cst, parentPath, "Delete parent");
+			const index = slotIndex(target.container, pathLast(op.path));
+			if (index < 0) throw new Error("Delete path does not exist");
+			return [deleteSlot(cst, target, index)];
+		}
+		case "duplicate-node": {
+			const parentPath = pathParent(op.path);
+			if (!parentPath) throw new Error("Cannot duplicate root");
+			const target = requireSlots(cst, parentPath, "Duplicate parent");
+			const index = slotIndex(target.container, pathLast(op.path));
+			if (index < 0) throw new Error("Duplicate path does not exist");
+			const container = target.container;
+			let text: string;
+			if (container.type === "object") {
+				const member = container.members[index];
+				const parentValue = getAt(baseValue, parentPath) as Record<string, unknown>;
+				if (!member) throw new Error("Duplicate path does not exist");
+				const newKey = nextAvailableKey(parentValue, member.key);
+				text = `${JSON.stringify(newKey)}${cst.source.slice(member.keyEnd, member.value.offset)}${nodeText(cst, member.value)}`;
+			} else {
+				const item = container.items[index];
+				if (!item) throw new Error("Duplicate path does not exist");
+				text = nodeText(cst, item);
+			}
+			return [insertSlot(cst, target, index + 1, indentUnit, () => text)];
+		}
+		case "move-node": {
+			const parentPath = pathParent(op.path);
+			if (!parentPath) throw new Error("Cannot move root");
+			const target = requireSlots(cst, parentPath, "Move parent");
+			const index = slotIndex(target.container, pathLast(op.path));
+			if (index < 0) throw new Error("Move path does not exist");
+			const other = op.direction === "up" ? index - 1 : index + 1;
+			if (other < 0 || other >= target.slots.length) return [];
+			return swapSlots(cst, target, index, other);
+		}
+	}
 }
 
 export const jsonAdapter: DataDocumentAdapter = {
@@ -451,70 +410,37 @@ export const jsonAdapter: DataDocumentAdapter = {
 		// not a syntax error. It is saveable even when "allow invalid source"
 		// is off; UI emptiness and JSON syntax validity are separate concepts.
 		if (trimmed.length === 0) {
+			const state: JsonState = { cst: { source, root: null, duplicateKeys: [] }, edited: false };
 			return {
 				ok: true,
-				document: { format: "json", value: null },
+				document: { format: "json", value: null, raw: state },
 				diagnostics: [],
 			};
 		}
 		try {
+			// JSON.parse is the validator (and gives the familiar messages);
+			// the CST keeps the exact text that tree edits splice into, so
+			// key order, number literals (even 1e400 or 2^53+1) and escapes
+			// survive untouched.
 			const value = JSON.parse(source) as unknown;
-			// Overflowing literals such as 1e309 are valid JSON but parse to
-			// Infinity. The scanner below reports them as precision-unsafe so
-			// the file stays editable (and saveable) in source mode.
-			const structural = scanJsonStructuralIssues(source);
-			if (hasNonFiniteNumber(value) && (structural?.unsafeNumbers.length ?? 0) === 0) {
-				throw new Error("JSON cannot contain non-finite numbers");
-			}
-			// Detect precision loss and duplicate members at the lexeme level:
-			// checking Number.isSafeInteger() after parsing cannot recover the
-			// original literal, and plain objects silently collapse duplicates.
-			// Unsafe documents stay editable as source but refuse tree edits so
-			// an unrelated field change can never rewrite untouched values.
-			if (structural) {
-				const diagnostics: NodeDiagnostic[] = [];
-				let treeSupported: boolean | undefined;
-				if (structural.unsafeNumbers.length > 0) {
-					treeSupported = false;
-					diagnostics.push(
+			const cst = parseJsonCst(source);
+			const state: JsonState = { cst, edited: false };
+			if (cst.duplicateKeys.length > 0) {
+				return {
+					ok: true,
+					document: { format: "json", value, treeSupported: false, raw: state },
+					diagnostics: [
 						createDiagnostic({
 							severity: "warning",
 							source: "parser",
-							message: `Tree editing disabled: number literal(s) ${structural.unsafeNumbers.slice(0, 3).join(", ")} cannot round-trip through binary64 without changing value. Use source mode.`,
+							message: `Tree editing disabled: duplicate object member(s) ${cst.duplicateKeys.slice(0, 3).map((k) => JSON.stringify(k)).join(", ")} cannot be addressed by key. Use source mode or normalize explicitly.`,
 						}),
-					);
-				}
-				if (structural.duplicateKeys.length > 0) {
-					treeSupported = false;
-					diagnostics.push(
-						createDiagnostic({
-							severity: "warning",
-							source: "parser",
-							message: `Tree editing disabled: duplicate object member(s) ${structural.duplicateKeys.slice(0, 3).map((k) => JSON.stringify(k)).join(", ")} would be collapsed by tree editing. Use source mode or normalize explicitly.`,
-						}),
-					);
-				}
-				if (structural.reorderedKeys.length > 0) {
-					treeSupported = false;
-					diagnostics.push(
-						createDiagnostic({
-							severity: "warning",
-							source: "parser",
-							message: `Tree editing disabled: integer-like key(s) ${structural.reorderedKeys.slice(0, 3).map((k) => JSON.stringify(k)).join(", ")} would be moved ahead of other keys by tree editing. Use source mode to keep the current key order.`,
-						}),
-					);
-				}
-				if (treeSupported === false) {
-					return {
-						ok: true,
-						document: { format: "json", value, treeSupported: false },
-						diagnostics,
-					};
-				}
+					],
+				};
 			}
 			return {
 				ok: true,
-				document: { format: "json", value },
+				document: { format: "json", value, raw: state },
 				diagnostics: [],
 			};
 		} catch (error) {
@@ -539,23 +465,29 @@ export const jsonAdapter: DataDocumentAdapter = {
 	},
 
 	serialize(document: ParsedDocument, options: SerializeOptions): SerializeResult {
-		// A source-only document's value has already lost information
-		// (rounded numbers, collapsed duplicates, reordered keys); its source
-		// text is the only faithful copy, so never regenerate it from value.
+		// A source-only document's value has lost information (collapsed
+		// duplicate keys); its source text is the only faithful copy.
 		if (document.treeSupported === false) {
 			throw new Error("Cannot serialize a source-only JSON document; edit it in source mode");
 		}
-		assertFiniteJsonNumbers(document.value, "JSON document");
-		const indent = options.jsonIndent === "tab" ? "\t" : (options.jsonIndent ?? 2);
-		const value = options.jsonSortKeysOnFormat ? sortKeysDeep(document.value) : document.value;
-		let text = JSON.stringify(value, null, indent);
-		if (text === undefined) text = "null";
+		const state = getJsonState(document);
+		let text: string;
+		if (state.edited && !state.generatedRoot) {
+			// A tree edit: the spliced source is the result. Untouched text,
+			// key order and literals stay exactly as they were.
+			text = state.cst.source;
+		} else {
+			// Explicit Format (or a document created from blank source):
+			// reformat with the configured indent, keeping literals.
+			text = formatJsonCst(state.cst, indentUnitOf(options), options.jsonSortKeysOnFormat === true);
+		}
 		if (options.jsonTrailingNewline && !text.endsWith("\n")) text += "\n";
 		return { text };
 	},
 
 	buildTree(document: ParsedDocument, expanded: TreeExpansion, maxRows = Infinity): TreeNode[] {
-		return buildTreeRows(document.value, "json", expanded, maxRows);
+		if (document.treeSupported === false) return [];
+		return buildJsonCstTree(getJsonState(document).cst, expanded, maxRows);
 	},
 
 	getValue(document: ParsedDocument, path: DataPath): unknown {
@@ -565,7 +497,7 @@ export const jsonAdapter: DataDocumentAdapter = {
 	applyOperation(document: ParsedDocument, operation: DataOperation): OperationResult {
 		const diagnostics: NodeDiagnostic[] = [];
 		if (document.treeSupported === false) {
-			const message = "Tree editing is disabled for this document (precision-unsafe numbers, duplicate keys, or integer-like keys out of order); use source mode";
+			const message = "Tree editing is disabled for this document (duplicate keys); use source mode";
 			return {
 				ok: false,
 				document,
@@ -574,11 +506,45 @@ export const jsonAdapter: DataDocumentAdapter = {
 			};
 		}
 		try {
-			assertFiniteJsonNumbers(document.value, "JSON document");
-			const next = applyOperationToValue(document.value, operation, diagnostics);
+			const state = getJsonState(document);
+			const { cst } = state;
+			let op = operation;
+			if (op.type === "convert-node") {
+				const node = findCstNode(cst, op.path);
+				// Number -> string keeps the literal's exact digits.
+				if (node?.type === "number" && op.nextType === "string") {
+					op = { type: "set-value", path: op.path, value: nodeText(cst, node) };
+				}
+			}
+			const next = applyOperationToValue(document.value, op, diagnostics);
+			if (op.type === "convert-node") {
+				op = { type: "set-value", path: op.path, value: getAt(next, op.path) as StructuredValue };
+			}
+			let source: string;
+			let generatedRoot = false;
+			if (!cst.root) {
+				if (op.type !== "set-value" || op.path.segments.length > 0) {
+					throw new Error("Cannot edit inside an empty document");
+				}
+				source = JSON.stringify(op.value) ?? "null";
+				generatedRoot = true;
+			} else {
+				source = applyTextEdits(cst.source, operationEdits(cst, document.value, op, detectIndentUnit(cst.source)));
+			}
+			// Independent check: the spliced text must decode to exactly the
+			// value the operation describes, or the edit is refused.
+			const decoded = JSON.parse(source) as unknown;
+			if (!jsonValuesEqual(decoded, next)) {
+				throw new Error("Internal error: the edited text does not match the requested change; nothing was changed");
+			}
+			const nextState: JsonState = {
+				cst: parseJsonCst(source),
+				edited: true,
+				generatedRoot: generatedRoot || state.generatedRoot === true,
+			};
 			return {
 				ok: true,
-				document: { format: "json", value: next },
+				document: { format: "json", value: next, raw: nextState },
 				diagnostics,
 			};
 		} catch (error) {
@@ -693,7 +659,7 @@ function applyOperationToValue(root: unknown, op: DataOperation, diagnostics: No
 					entries.push([k, v]);
 					if (k === last.key) entries.push([newKey, cloned]);
 				}
-				return setAt(root, parentPath, rebuildJsonObject(entries, newKey));
+				return setAt(root, parentPath, rebuildJsonObject(entries));
 			}
 			throw new Error("Path/parent type mismatch");
 		}
@@ -793,14 +759,14 @@ function insertIntoObject(
 	value: StructuredValue,
 ): Record<string, unknown> {
 	if (position === "child-start") {
-		return rebuildJsonObject([[key, value], ...Object.entries(parent)], key);
+		return rebuildJsonObject([[key, value], ...Object.entries(parent)]);
 	}
 	if (position === "child-end" || !referencePath) {
-		return rebuildJsonObject([...Object.entries(parent), [key, value]], key);
+		return rebuildJsonObject([...Object.entries(parent), [key, value]]);
 	}
 	const last = pathLast(referencePath);
 	if (!last || last.type !== "key") {
-		return rebuildJsonObject([...Object.entries(parent), [key, value]], key);
+		return rebuildJsonObject([...Object.entries(parent), [key, value]]);
 	}
 	const entries: [string, unknown][] = [];
 	for (const [k, v] of Object.entries(parent)) {
@@ -808,7 +774,7 @@ function insertIntoObject(
 		entries.push([k, v]);
 		if (position === "after" && k === last.key) entries.push([key, value]);
 	}
-	return rebuildJsonObject(entries, key);
+	return rebuildJsonObject(entries);
 }
 
 function nextAvailableKey(parent: Record<string, unknown>, baseKey: string): string {

@@ -67,7 +67,7 @@ The optional schema validator interprets the JSON schemas you configure in your 
 - Manual `Save now` from the toolbar
 - Saving is blocked (both manual and auto) while the document has parse errors; override with the "Allow saving invalid source" advanced setting
 - If another app or sync changes the open file, a Data Editor pane with no unsaved edits reloads the new contents. A pane with unsaved edits keeps them, reports the conflict, and never overwrites the other change.
-- JSON that tree edits cannot reproduce exactly opens in source mode. This covers precision-unsafe or overflowing numbers, duplicate keys, and integer-like keys such as `"10"` written after other keys.
+- JSON tree edits change only the edited text. Key order (including integer-like keys such as `"10"`), number literals such as `9007199254740993` or `1e400`, string escapes, and the formatting of everything else stay as written. **Format** reformats the whole file. Files with duplicate keys open in source mode.
 
 ![A search for temperature highlights the matching property in the recipe tree](./docs/screenshots/tree-search.png)
 

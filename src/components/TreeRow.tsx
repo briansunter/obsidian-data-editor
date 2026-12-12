@@ -234,6 +234,9 @@ export default function TreeRow(props: TreeRowProps) {
 					<ScalarEditor
 						valueType={node.valueType}
 						value={getCurrentValue()}
+						initialText={
+							node.valueType === "number" && node.path.format === "json" ? node.valuePreview : undefined
+						}
 						onCommit={(next) => {
 							setEditingValue(false);
 							onCommitValue(next);

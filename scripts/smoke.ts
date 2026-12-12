@@ -41,7 +41,8 @@ function expect(label: string, actual: unknown, expected: unknown): void {
 	expect("json array append", insertOp.document.value, { alpha: 99, b: [2, 3, 4] });
 
 	const ser = jsonAdapter.serialize(insertOp.document, { jsonIndent: 2, jsonTrailingNewline: false });
-	expect("json serialize", ser.text, '{\n  "alpha": 99,\n  "b": [\n    2,\n    3,\n    4\n  ]\n}');
+	// Tree edits splice the original compact source instead of reformatting it.
+	expect("json serialize", ser.text, '{"alpha":99,"b":[2,3,4]}');
 }
 
 // JSON adapter: tree flattening
