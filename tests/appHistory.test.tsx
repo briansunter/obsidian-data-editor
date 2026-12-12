@@ -48,6 +48,8 @@ interface MountedApp {
 	saved: string[];
 	/** Simulate the host reporting new disk contents written by another app. */
 	externalChange: (diskText: string, matchesBaseline?: boolean) => Promise<string | null>;
+	/** Re-render with a new file path, as the view does after a rename. */
+	rename: (filePath: string) => Promise<void>;
 	unmount: () => Promise<void>;
 }
 
@@ -61,12 +63,12 @@ async function mountApp(initialSource: string = INITIAL): Promise<MountedApp> {
 	const container = window.document.createElement("div") as unknown as HTMLDivElement;
 	(window.document.body as unknown as HTMLElement).appendChild(container);
 	const root = createRoot(container);
-	await act(async () => {
+	const render = (filePath: string) =>
 		root.render(
 			createElement(AppC, {
 				initialSource,
 				format: "json",
-				filePath: "history-test.json",
+				filePath,
 				settings: testSettings(),
 				onSave: (text: string) => {
 					saved.push(text);
@@ -77,10 +79,17 @@ async function mountApp(initialSource: string = INITIAL): Promise<MountedApp> {
 				},
 			}),
 		);
+	await act(async () => {
+		render("history-test.json");
 	});
 	return {
 		container,
 		saved,
+		rename: async (filePath: string) => {
+			await act(async () => {
+				render(filePath);
+			});
+		},
 		externalChange: async (diskText: string, matchesBaseline = false) => {
 			let outcome: string | null = null;
 			await act(async () => {
@@ -437,6 +446,20 @@ describe("external file changes", () => {
 			await typeSource(app.container, '{"a":1,"b":0}');
 			expect(await app.externalChange('{"a":1,"b":0}')).toBe("adopted");
 			expect(sourceText(app.container)).toBe('{"a":1,"b":0}');
+		} finally {
+			await app.unmount();
+		}
+	});
+});
+
+describe("renaming the open file", () => {
+	test("keeps unsaved edits and history", async () => {
+		const app = await mountApp();
+		try {
+			await typeSource(app.container, '{"a":5,"b":0}');
+			await app.rename("renamed.json");
+			expect(sourceText(app.container)).toBe('{"a":5,"b":0}');
+			expect(query(app.container, 'button[aria-label="Undo"]').hasAttribute("disabled")).toBe(false);
 		} finally {
 			await app.unmount();
 		}

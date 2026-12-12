@@ -43,6 +43,14 @@ export class DataEditorView extends FileView {
 		// name is unavailable (including test fakes).
 		setRecoveryVaultScope(this.resolveVaultScope());
 		this.register(this.plugin.subscribeToSettings((settings) => this.renderCurrentFile(settings)));
+		// Renaming the open file keeps the session: re-render so the editor
+		// uses the new path for recovery copies and schema lookup.
+		this.registerEvent(
+			this.app.vault.on("rename", (file) => {
+				const session = this.loadedDataFile;
+				if (session && file === session.file) this.renderCurrentFile(this.plugin.getSettingsSnapshot());
+			}),
+		);
 		this.registerEvent(
 			this.app.vault.on("modify", (file) => {
 				const session = this.loadedDataFile;

@@ -469,3 +469,49 @@ export function clearAllRecoveryCopies(filePath: string): void {
 	}
 	for (const key of memoryKeysForFile(filePath)) memoryFallback.delete(key);
 }
+
+/**
+ * Re-key every recovery record of a renamed file to its new path, so a
+ * draft saved before the rename is still offered when the file is opened
+ * under its new name. A record leaves the old path only after its new copy
+ * is stored with the same durability; otherwise the old copy is kept.
+ */
+export function moveRecoveryCopies(oldPath: string, newPath: string): void {
+	if (oldPath === newPath) return;
+	const current = currentPerSession(oldPath);
+	if (current.size === 0) return;
+	const store = storage();
+	const replicas = collectCandidates(oldPath);
+	for (const [sessionId, winner] of current) {
+		const record: RecoveryRecord = { ...winner.record, filePath: newPath };
+		const key = recoveryKey(newPath, sessionId);
+		let stored = false;
+		if (winner.durable && store) {
+			try {
+				const existing = readStoredRecord(store, key, newPath);
+				if (!existing || existing.seq <= record.seq) store.setItem(key, JSON.stringify(record));
+				stored = true;
+			} catch {
+				stored = false;
+			}
+		} else if (!winner.durable) {
+			const existing = memoryFallback.get(key);
+			if (!existing || existing.seq <= record.seq) memoryFallback.set(key, record);
+			stored = true;
+		}
+		if (!stored) continue;
+		for (const replica of replicas) {
+			if (replica.record.sessionId === sessionId) replica.remove();
+		}
+	}
+	if (store) {
+		try {
+			// Legacy-format records were migrated into per-session keys by
+			// collectCandidates above and moved with them.
+			if (!readLegacyRecord(store, oldPath)) return;
+			if (readRecoveryCopy(newPath)) for (const key of legacyKeys(oldPath)) store.removeItem(key);
+		} catch {
+			// Leftover legacy keys are harmless.
+		}
+	}
+}

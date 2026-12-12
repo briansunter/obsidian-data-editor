@@ -205,7 +205,13 @@ export default function DataEditorApp({
 		},
 	});
 
+	// Read through a ref so a rename (a new filePath for the same open file)
+	// does not reset the session and discard unsaved edits.
+	const filePathRef = useRef(filePath);
+	filePathRef.current = filePath;
+
 	useEffect(() => {
+		const filePath = filePathRef.current;
 		setLossyEdit(null);
 		setSource(initialSource);
 		setSavedSource(initialSource);
@@ -239,7 +245,7 @@ export default function DataEditorApp({
 		} catch {
 			setRecoveryNotice(null);
 		}
-	}, [initialSource, filePath, cancel, showRecoveryNotice]);
+	}, [initialSource, cancel, showRecoveryNotice]);
 
 	const parseResult = useMemo(() => {
 		if (!adapter) return null;

@@ -493,3 +493,22 @@ describe("view reacts to external file changes", () => {
 		expect(disk["note.json"]).toBe('{"mine":true}');
 	});
 });
+
+describe("view follows a rename of the open file", () => {
+	test("re-renders with the new path and keeps the same session", async () => {
+		resetSpies();
+		const { view, handlers } = makeHarness({ "a.json": '{"a":1}' });
+		const file = tfile("a.json");
+		await view.onLoadFile(file);
+		const before = renders.length;
+		(file as unknown as { path: string; name: string }).path = "b.json";
+		(file as unknown as { path: string; name: string }).name = "b.json";
+		for (const handler of handlers) if (handler.event === "rename") handler.callback(file, "a.json");
+		expect(renders.length).toBe(before + 1);
+		expect(lastRenderProps()["filePath"]).toBe("b.json");
+		expect(unmountCalls).toBe(0);
+		// A rename of some other file does not re-render.
+		for (const handler of handlers) if (handler.event === "rename") handler.callback(tfile("c.json"), "x.json");
+		expect(renders.length).toBe(before + 1);
+	});
+});
