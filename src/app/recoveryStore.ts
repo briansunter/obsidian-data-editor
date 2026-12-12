@@ -52,6 +52,13 @@ let vaultScope: string | null = null;
  * from the vault name when available. Reads always include unscoped keys
  * so drafts written before scoping remain discoverable.
  */
+/** Scope name for a vault, or null when the host does not report one. */
+export function recoveryScopeForVault(vault: unknown): string | null {
+	const named = vault as { getName?: () => unknown } | null;
+	const name = named && typeof named.getName === "function" ? named.getName() : null;
+	return typeof name === "string" && name.length > 0 ? name : null;
+}
+
 export function setRecoveryVaultScope(scope: string | null): void {
 	vaultScope = scope;
 }
@@ -504,14 +511,7 @@ export function moveRecoveryCopies(oldPath: string, newPath: string): void {
 			if (replica.record.sessionId === sessionId) replica.remove();
 		}
 	}
-	if (store) {
-		try {
-			// Legacy-format records were migrated into per-session keys by
-			// collectCandidates above and moved with them.
-			if (!readLegacyRecord(store, oldPath)) return;
-			if (readRecoveryCopy(newPath)) for (const key of legacyKeys(oldPath)) store.removeItem(key);
-		} catch {
-			// Leftover legacy keys are harmless.
-		}
-	}
+	// Legacy-format records were already migrated into per-session keys by
+	// collectCandidates (which removes the legacy key only after the
+	// replacement is stored), so they moved with the loop above.
 }

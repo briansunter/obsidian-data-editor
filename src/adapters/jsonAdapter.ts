@@ -24,6 +24,7 @@ import {
 	applyTextEdits,
 	buildJsonCstTree,
 	deleteSlot,
+	eolOf,
 	findCstNode,
 	formatJsonCst,
 	insertSlot,
@@ -303,7 +304,7 @@ function setValueEdit(cst: JsonCst, node: CstNode, value: unknown, indentUnit: s
 	return {
 		offset: node.offset,
 		length: node.end - node.offset,
-		text: renderValue(value, multiline, lineIndent(cst.source, node.offset), indentUnit),
+		text: renderValue(value, multiline, lineIndent(cst.source, node.offset), indentUnit, eolOf(cst.source)),
 	};
 }
 
@@ -349,13 +350,13 @@ function operationEdits(cst: JsonCst, baseValue: unknown, op: DataOperation, ind
 				const separator = memberSeparator(cst, container);
 				return [
 					insertSlot(cst, target, index, indentUnit, (multiline, memberIndent) =>
-						`${JSON.stringify(key)}${separator}${renderValue(op.value, multiline, memberIndent, indentUnit)}`,
+						`${JSON.stringify(key)}${separator}${renderValue(op.value, multiline, memberIndent, indentUnit, eolOf(cst.source))}`,
 					),
 				];
 			}
 			return [
 				insertSlot(cst, target, index, indentUnit, (multiline, memberIndent) =>
-					renderValue(op.value, multiline, memberIndent, indentUnit),
+					renderValue(op.value, multiline, memberIndent, indentUnit, eolOf(cst.source)),
 				),
 			];
 		}
@@ -423,7 +424,24 @@ export const jsonAdapter: DataDocumentAdapter = {
 			// key order, number literals (even 1e400 or 2^53+1) and escapes
 			// survive untouched.
 			const value = JSON.parse(source) as unknown;
-			const cst = parseJsonCst(source);
+			let cst: JsonCst;
+			try {
+				cst = parseJsonCst(source);
+			} catch {
+				// Valid JSON the CST cannot hold (e.g. nesting deeper than the
+				// call stack): keep it editable and saveable as source.
+				return {
+					ok: true,
+					document: { format: "json", value, treeSupported: false, raw: { cst: { source, root: null, duplicateKeys: [] }, edited: false } },
+					diagnostics: [
+						createDiagnostic({
+							severity: "warning",
+							source: "parser",
+							message: "Tree editing disabled: this JSON is nested too deeply for the tree. Use source mode; saving works normally.",
+						}),
+					],
+				};
+			}
 			const state: JsonState = { cst, edited: false };
 			if (cst.duplicateKeys.length > 0) {
 				return {

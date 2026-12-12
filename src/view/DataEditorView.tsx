@@ -6,7 +6,7 @@ import type { DataEditorSettings } from "../settings";
 import { VIEW_TYPE_DATA_EDITOR, detectFormat, type DataFormat } from "./viewTypes";
 import { resolveFileSave } from "./fileConflict";
 import type { CloseResult, ExternalChangeFn, PrepareUnloadFn } from "../app/closeOutcome";
-import { setRecoveryVaultScope } from "../app/recoveryStore";
+import { recoveryScopeForVault, setRecoveryVaultScope } from "../app/recoveryStore";
 
 export { VIEW_TYPE_DATA_EDITOR } from "./viewTypes";
 
@@ -60,9 +60,7 @@ export class DataEditorView extends FileView {
 	}
 
 	private resolveVaultScope(): string | null {
-		const vault = this.app.vault as unknown as { getName?: () => unknown };
-		const name = typeof vault.getName === "function" ? vault.getName() : null;
-		return typeof name === "string" && name.length > 0 ? name : null;
+		return recoveryScopeForVault(this.app.vault);
 	}
 
 	getViewType(): string {

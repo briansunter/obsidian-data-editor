@@ -956,6 +956,31 @@ describe("jsonAdapter order-preserving round trips", () => {
 		expect(jsonAdapter.serialize(r.document, { ...fmt, jsonTrailingNewline: true }).text).toBe('{"a":2}\n');
 	});
 
+	test("CRLF files get CRLF in inserted and formatted content", () => {
+		const src = '{\r\n  "a": 1\r\n}';
+		const text = edit(src, { type: "insert-child", parentPath: root(), position: "child-end", key: "b", value: { c: 1 } });
+		expect(text).toBe('{\r\n  "a": 1,\r\n  "b": {\r\n    "c": 1\r\n  }\r\n}');
+		expect(jsonAdapter.serialize(parse('{"x":[1],"y":2}\r\n'), fmt).text).toBe('{\r\n  "x": [\r\n    1\r\n  ],\r\n  "y": 2\r\n}');
+	});
+
+	test("JSON nested deeper than the tree can hold stays valid and source-only", () => {
+		const depth = 200000;
+		const src = "[".repeat(depth) + "]".repeat(depth);
+		let parsedNatively = true;
+		try {
+			JSON.parse(src);
+		} catch {
+			parsedNatively = false;
+		}
+		const r = jsonAdapter.parse(src);
+		if (parsedNatively) {
+			expect(r.ok).toBe(true);
+			expect(r.document?.treeSupported).toBe(false);
+		} else {
+			expect(r.ok).toBe(false);
+		}
+	});
+
 	test("duplicate keys remain source-only", () => {
 		expect(jsonAdapter.parse('{"a":1,"a":2}').document?.treeSupported).toBe(false);
 	});

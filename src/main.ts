@@ -2,7 +2,7 @@ import { Plugin } from "obsidian";
 import { DataEditorView, VIEW_TYPE_DATA_EDITOR } from "./view/DataEditorView";
 import { DataEditorSettingTab, type DataEditorSettings } from "./settings";
 import { normalizeSettings } from "./settingsModel";
-import { moveRecoveryCopies, setRecoveryVaultScope } from "./app/recoveryStore";
+import { moveRecoveryCopies, recoveryScopeForVault, setRecoveryVaultScope } from "./app/recoveryStore";
 
 const DATA_FILE = /\.(?:json|ya?ml)$/i;
 
@@ -20,8 +20,7 @@ export default class DataEditorPlugin extends Plugin {
 
 		this.addSettingTab(new DataEditorSettingTab(this.app, this));
 
-		const vaultName = this.app.vault.getName();
-		setRecoveryVaultScope(vaultName.length > 0 ? vaultName : null);
+		setRecoveryVaultScope(recoveryScopeForVault(this.app.vault));
 		// Recovery copies are keyed by path: carry them along when a data
 		// file is renamed or moved, whether or not it is open.
 		this.registerEvent(

@@ -298,6 +298,7 @@ export function buildJsonCstTree(cst: JsonCst, expanded: TreeExpansion, maxRows 
 /** Full reformat (the explicit Format action), keeping literals and key order unless sorting. */
 export function formatJsonCst(cst: JsonCst, indentUnit: string, sortKeys: boolean): string {
 	if (!cst.root) return "null";
+	const nl = eolOf(cst.source);
 	const fmt = (node: CstNode, indent: string): string => {
 		const inner = indent + indentUnit;
 		if (node.type === "object") {
@@ -308,11 +309,11 @@ export function formatJsonCst(cst: JsonCst, indentUnit: string, sortKeys: boolea
 			const parts = members.map(
 				(m) => `${inner}${cst.source.slice(m.keyOffset, m.keyEnd)}: ${fmt(m.value, inner)}`,
 			);
-			return `{\n${parts.join(",\n")}\n${indent}}`;
+			return `{${nl}${parts.join(`,${nl}`)}${nl}${indent}}`;
 		}
 		if (node.type === "array") {
 			if (node.items.length === 0) return "[]";
-			return `[\n${node.items.map((item) => inner + fmt(item, inner)).join(",\n")}\n${indent}]`;
+			return `[${nl}${node.items.map((item) => inner + fmt(item, inner)).join(`,${nl}`)}${nl}${indent}]`;
 		}
 		return nodeText(cst, node);
 	};
@@ -349,10 +350,22 @@ function wsBefore(source: string, offset: number): string {
 	return source.slice(i, offset);
 }
 
+/** Line ending used by the document (CRLF files stay CRLF). */
+export function eolOf(source: string): string {
+	return source.includes("\r\n") ? "\r\n" : "\n";
+}
+
 /** Serialize a new value for insertion at an indentation level. */
-export function renderValue(value: unknown, multiline: boolean, baseIndent: string, indentUnit: string): string {
-	if (!multiline) return JSON.stringify(value);
-	return JSON.stringify(value, null, indentUnit).replace(/\n/g, `\n${baseIndent}`);
+export function renderValue(
+	value: unknown,
+	multiline: boolean,
+	baseIndent: string,
+	indentUnit: string,
+	eol = "\n",
+): string {
+	const text = multiline ? JSON.stringify(value, null, indentUnit) : JSON.stringify(value);
+	if (text === undefined) throw new Error("Value cannot be written as JSON");
+	return multiline ? text.replace(/\n/g, `${eol}${baseIndent}`) : text;
 }
 
 export interface SlotContainer {
@@ -386,8 +399,9 @@ export function insertSlot(
 		const multiline = source.includes("\n") || container === cst.root;
 		const containerIndent = lineIndent(source, container.offset);
 		const memberIndent = containerIndent + indentUnit;
+		const eol = eolOf(source);
 		const text = multiline
-			? `\n${memberIndent}${render(true, memberIndent)}\n${containerIndent}`
+			? `${eol}${memberIndent}${render(true, memberIndent)}${eol}${containerIndent}`
 			: render(false, "");
 		return { offset: container.offset + 1, length: container.end - 1 - (container.offset + 1), text };
 	}
