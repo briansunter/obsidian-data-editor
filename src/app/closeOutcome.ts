@@ -14,4 +14,8 @@ export type PrepareUnloadFn = () => Promise<CloseResult>;
  */
 export type ExternalChangeOutcome = "adopted" | "kept-draft";
 
-export type ExternalChangeFn = (diskText: string) => ExternalChangeOutcome;
+/**
+ * `matchesBaseline` is true when disk again holds the last text this pane
+ * saved or loaded (for example another app reverted its change).
+ */
+export type ExternalChangeFn = (diskText: string, matchesBaseline: boolean) => ExternalChangeOutcome;

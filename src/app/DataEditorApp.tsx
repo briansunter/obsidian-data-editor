@@ -292,10 +292,18 @@ export default function DataEditorApp({
 	// A clean editor shows the new contents; unsaved edits are never
 	// replaced, and the conflict is reported now instead of at save time.
 	const handleExternalChange = useCallback(
-		(diskText: string): ExternalChangeOutcome => {
+		(diskText: string, matchesBaseline: boolean): ExternalChangeOutcome => {
+			if (matchesBaseline) {
+				// Disk is back to what this pane last saved: any conflict
+				// reported earlier is resolved; nothing else changes.
+				setSaveError((prev) => (prev === EXTERNAL_CHANGE_CONFLICT_MESSAGE ? null : prev));
+				return "adopted";
+			}
 			if (diskText === sourceRef.current) {
+				cancel();
 				savedSourceRef.current = diskText;
 				setSavedSource(diskText);
+				clearRecoveryForText(filePath, diskText);
 				setSaveError(null);
 				return "adopted";
 			}
@@ -319,7 +327,7 @@ export default function DataEditorApp({
 			setOperationDiagnostics([]);
 			return "adopted";
 		},
-		[cancel],
+		[cancel, filePath],
 	);
 
 	useEffect(() => {

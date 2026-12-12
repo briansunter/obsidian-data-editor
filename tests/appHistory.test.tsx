@@ -47,7 +47,7 @@ interface MountedApp {
 	container: HTMLDivElement;
 	saved: string[];
 	/** Simulate the host reporting new disk contents written by another app. */
-	externalChange: (diskText: string) => Promise<string | null>;
+	externalChange: (diskText: string, matchesBaseline?: boolean) => Promise<string | null>;
 	unmount: () => Promise<void>;
 }
 
@@ -56,7 +56,7 @@ async function mountApp(initialSource: string = INITIAL): Promise<MountedApp> {
 	const createRoot = createRootRef.current;
 	if (!AppC || !createRoot) throw new Error("app not loaded");
 	const saved: string[] = [];
-	let externalHandler: ((diskText: string) => string) | null = null;
+	let externalHandler: ((diskText: string, matchesBaseline: boolean) => string) | null = null;
 	// happy-dom nodes are cast once here so the helpers below stay in DOM-lib types.
 	const container = window.document.createElement("div") as unknown as HTMLDivElement;
 	(window.document.body as unknown as HTMLElement).appendChild(container);
@@ -72,7 +72,7 @@ async function mountApp(initialSource: string = INITIAL): Promise<MountedApp> {
 					saved.push(text);
 					return Promise.resolve();
 				},
-				onExternalChange: (handler: ((diskText: string) => string) | null) => {
+				onExternalChange: (handler: ((diskText: string, matchesBaseline: boolean) => string) | null) => {
 					externalHandler = handler;
 				},
 			}),
@@ -81,10 +81,10 @@ async function mountApp(initialSource: string = INITIAL): Promise<MountedApp> {
 	return {
 		container,
 		saved,
-		externalChange: async (diskText: string) => {
+		externalChange: async (diskText: string, matchesBaseline = false) => {
 			let outcome: string | null = null;
 			await act(async () => {
-				outcome = externalHandler ? externalHandler(diskText) : null;
+				outcome = externalHandler ? externalHandler(diskText, matchesBaseline) : null;
 			});
 			return outcome;
 		},
@@ -420,6 +420,10 @@ describe("external file changes", () => {
 			expect(await app.externalChange('{"theirs":true}')).toBe("kept-draft");
 			expect(sourceText(app.container)).toBe('{"a":1,"b":0}');
 			expect(app.container.textContent).toContain("changed outside Data Editor");
+			// The other app reverts its change: the conflict is gone, the draft stays.
+			expect(await app.externalChange(INITIAL, true)).toBe("adopted");
+			expect(app.container.textContent).not.toContain("changed outside Data Editor");
+			expect(sourceText(app.container)).toBe('{"a":1,"b":0}');
 		} finally {
 			await app.unmount();
 		}

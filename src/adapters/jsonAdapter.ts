@@ -462,7 +462,8 @@ export const jsonAdapter: DataDocumentAdapter = {
 			// Overflowing literals such as 1e309 are valid JSON but parse to
 			// Infinity. The scanner below reports them as precision-unsafe so
 			// the file stays editable (and saveable) in source mode.
-			if (hasNonFiniteNumber(value) && (scanJsonStructuralIssues(source)?.unsafeNumbers.length ?? 0) === 0) {
+			const structural = scanJsonStructuralIssues(source);
+			if (hasNonFiniteNumber(value) && (structural?.unsafeNumbers.length ?? 0) === 0) {
 				throw new Error("JSON cannot contain non-finite numbers");
 			}
 			// Detect precision loss and duplicate members at the lexeme level:
@@ -470,7 +471,6 @@ export const jsonAdapter: DataDocumentAdapter = {
 			// original literal, and plain objects silently collapse duplicates.
 			// Unsafe documents stay editable as source but refuse tree edits so
 			// an unrelated field change can never rewrite untouched values.
-			const structural = scanJsonStructuralIssues(source);
 			if (structural) {
 				const diagnostics: NodeDiagnostic[] = [];
 				let treeSupported: boolean | undefined;

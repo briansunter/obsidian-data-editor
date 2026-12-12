@@ -17,6 +17,14 @@ interface LoadedDataFile {
 	format: DataFormat;
 	/** Text of a save in progress, so its own modify event is not mistaken for an external change. */
 	writing: string | null;
+	/** Settles when the in-flight save (if any) has finished. */
+	saving: Promise<void>;
+	/** Bumped when a save starts or ends; a disk read spanning a save is stale. */
+	saveEpoch: number;
+	/** Latest external-change check; older checks yield to it. */
+	syncSeq: number;
+	/** A modify arrived before the editor registered its handler. */
+	syncMissed: boolean;
 }
 
 export class DataEditorView extends FileView {
@@ -106,6 +114,10 @@ export class DataEditorView extends FileView {
 			baseline: content,
 			format: detectFormat(file.extension),
 			writing: null,
+			saving: Promise.resolve(),
+			saveEpoch: 0,
+			syncSeq: 0,
+			syncMissed: false,
 		};
 
 		const container = this.contentEl;
@@ -160,15 +172,25 @@ export class DataEditorView extends FileView {
 	}
 
 	private async saveToDisk(session: LoadedDataFile, content: string): Promise<void> {
+		// Saves are serialized by the editor's SaveCoordinator, so one slot
+		// for the in-flight text is enough.
 		session.writing = content;
-		try {
-			await this.app.vault.process(session.file, (currentDiskSource) => {
+		session.saveEpoch += 1;
+		const write = this.app.vault
+			.process(session.file, (currentDiskSource) => {
 				const resolution = resolveFileSave(session.baseline, currentDiskSource, content);
 				return resolution === "write" ? content : currentDiskSource;
+			})
+			.then(() => {
+				session.baseline = content;
 			});
-			session.baseline = content;
+		const settled = write.catch(() => undefined);
+		session.saving = settled;
+		try {
+			await write;
 		} finally {
-			if (session.writing === content) session.writing = null;
+			session.writing = null;
+			session.saveEpoch += 1;
 		}
 	}
 
@@ -178,20 +200,36 @@ export class DataEditorView extends FileView {
 	 * keeps (and flags) unsaved edits otherwise.
 	 */
 	private async syncExternalChange(session: LoadedDataFile): Promise<void> {
-		let diskText: string;
-		try {
-			diskText = await this.app.vault.read(session.file);
-		} catch {
+		const seq = ++session.syncSeq;
+		const isCurrent = (): boolean => session === this.loadedDataFile && seq === session.syncSeq;
+		// A read that overlaps one of our own saves cannot tell our write
+		// from someone else's; wait for the save and read again. A genuine
+		// external change after that will still be on disk.
+		for (let attempt = 0; attempt < 5; attempt++) {
+			await session.saving;
+			if (!isCurrent()) return;
+			if (session.writing !== null) continue;
+			const epoch = session.saveEpoch;
+			let diskText: string;
+			try {
+				diskText = await this.app.vault.read(session.file);
+			} catch {
+				return;
+			}
+			if (!isCurrent()) return;
+			if (epoch !== session.saveEpoch || session.writing !== null) continue;
+			const handler = this.externalChange;
+			if (!handler) {
+				session.syncMissed = true;
+				return;
+			}
+			// Only the save baseline moves: `session.source` is the mount-time
+			// initialSource, and changing it would reset the editor on the
+			// next settings render.
+			const matchesBaseline = diskText === session.baseline;
+			if (handler(diskText, matchesBaseline) === "adopted") session.baseline = diskText;
 			return;
 		}
-		if (session !== this.loadedDataFile) return;
-		if (diskText === session.baseline || diskText === session.writing) return;
-		const handler = this.externalChange;
-		if (!handler) return;
-		// Only the save baseline moves: `session.source` is the mount-time
-		// initialSource, and changing it would reset the editor on the next
-		// settings render.
-		if (handler(diskText) === "adopted") session.baseline = diskText;
 	}
 
 	private setPrepareUnload = (prepare: PrepareUnloadFn | null): void => {
@@ -200,6 +238,11 @@ export class DataEditorView extends FileView {
 
 	private setExternalChange = (handler: ExternalChangeFn | null): void => {
 		this.externalChange = handler;
+		const session = this.loadedDataFile;
+		if (handler && session?.syncMissed) {
+			session.syncMissed = false;
+			void this.syncExternalChange(session);
+		}
 	};
 
 	private async prepareCurrentSessionForUnload(): Promise<CloseResult | null> {
