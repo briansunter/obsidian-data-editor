@@ -428,9 +428,13 @@ function buildYamlTree(root: Node | null, expanded: TreeExpansion, maxRows: numb
 	return rows;
 }
 
-function nodeMetadata(node: Node | null | undefined, _pair?: Pair | null): NodeMetadata | undefined {
+function nodeMetadata(node: Node | null | undefined, pair?: Pair | null): NodeMetadata | undefined {
 	const meta: NodeMetadata = {};
 	let any = false;
+	// Comments above or beside a mapping key live on the key node, which is
+	// where YAML writers usually put them ("# note\nkey: value").
+	const key = pair?.key;
+	const keyComment = isScalar(key) ? combineComments(key.commentBefore, key.comment) : null;
 	if (node && (isScalar(node) || isMap(node) || isSeq(node))) {
 		if (node.anchor) {
 			meta.anchor = node.anchor;
@@ -446,6 +450,11 @@ function nodeMetadata(node: Node | null | undefined, _pair?: Pair | null): NodeM
 			meta.commentText = before;
 			any = true;
 		}
+	}
+	if (keyComment) {
+		meta.hasComment = true;
+		meta.commentText = meta.commentText ? `${keyComment}\n${meta.commentText}` : keyComment;
+		any = true;
 	}
 	if (node && isAlias(node)) {
 		meta.alias = node.source;

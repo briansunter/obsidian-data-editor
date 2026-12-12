@@ -1201,3 +1201,15 @@ describe("yamlAdapter root-conversion regression", () => {
 		expect(typeof yamlAdapter.serialize(r.document, opts).text).toBe("string");
 	});
 });
+
+describe("yamlAdapter key comment badges", () => {
+	test("comments above a mapping key are shown on that row", () => {
+		const r = yamlAdapter.parse("name: Alice # inline\n# about age\nage: 30\nplain: 1\n");
+		const rows = yamlAdapter.buildTree(r.document!, () => true);
+		const byKey = new Map(rows.map((row) => [row.key, row.metadata]));
+		expect(byKey.get("age")?.hasComment).toBe(true);
+		expect(byKey.get("age")?.commentText).toBe("about age");
+		expect(byKey.get("name")?.commentText).toContain("inline");
+		expect(byKey.get("plain")?.hasComment).toBeUndefined();
+	});
+});
