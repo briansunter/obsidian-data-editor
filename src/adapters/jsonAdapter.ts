@@ -28,6 +28,7 @@ import {
 	findCstNode,
 	formatJsonCst,
 	insertSlot,
+	isMultilineDocument,
 	lineIndent,
 	memberSeparator,
 	nodeText,
@@ -300,7 +301,7 @@ function setValueEdit(cst: JsonCst, node: CstNode, value: unknown, indentUnit: s
 		// Same value: keep the literal (number spelling, string escapes).
 		return null;
 	}
-	const multiline = cst.source.includes("\n");
+	const multiline = isMultilineDocument(cst);
 	return {
 		offset: node.offset,
 		length: node.end - node.offset,
@@ -497,9 +498,12 @@ export const jsonAdapter: DataDocumentAdapter = {
 		} else {
 			// Explicit Format (or a document created from blank source):
 			// reformat with the configured indent, keeping literals.
-			text = formatJsonCst(state.cst, indentUnitOf(options), options.jsonSortKeysOnFormat === true);
+			// A document just created from blank source is indented but never
+			// sorted: sorting applies only to the explicit Format action.
+			const sortKeys = !state.edited && options.jsonSortKeysOnFormat === true;
+			text = formatJsonCst(state.cst, indentUnitOf(options), sortKeys);
 		}
-		if (options.jsonTrailingNewline && !text.endsWith("\n")) text += "\n";
+		if (options.jsonTrailingNewline && !text.endsWith("\n")) text += eolOf(state.cst.source);
 		return { text };
 	},
 
@@ -515,7 +519,7 @@ export const jsonAdapter: DataDocumentAdapter = {
 	applyOperation(document: ParsedDocument, operation: DataOperation): OperationResult {
 		const diagnostics: NodeDiagnostic[] = [];
 		if (document.treeSupported === false) {
-			const message = "Tree editing is disabled for this document (duplicate keys); use source mode";
+			const message = "Tree editing is disabled for this document (duplicate keys or nesting too deep); use source mode";
 			return {
 				ok: false,
 				document,
@@ -527,6 +531,14 @@ export const jsonAdapter: DataDocumentAdapter = {
 			const state = getJsonState(document);
 			const { cst } = state;
 			let op = operation;
+			if (op.type === "convert-node") {
+				const current = assertExistingJsonPath(document.value, op.path, "Convert path");
+				// Same type: nothing to do, and the subtree's text is kept as is.
+				// Marked edited so serialize returns the text instead of reformatting.
+				if (classifyValue(current) === op.nextType) {
+					return { ok: true, document: { ...document, raw: { ...state, edited: true } }, diagnostics };
+				}
+			}
 			if (op.type === "convert-node") {
 				const node = findCstNode(cst, op.path);
 				// Number -> string keeps the literal's exact digits.

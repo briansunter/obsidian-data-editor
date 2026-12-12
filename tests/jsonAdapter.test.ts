@@ -981,6 +981,37 @@ describe("jsonAdapter order-preserving round trips", () => {
 		}
 	});
 
+	test("converting a container to its own type leaves its text untouched", () => {
+		const src = '{"o":{"big":9007199254740993,"10":1,"a":1e400}}';
+		const r = jsonAdapter.applyOperation(parse(src), { type: "convert-node", path: key("o"), nextType: "object" });
+		expect(r.ok).toBe(true);
+		expect(jsonAdapter.serialize(r.document, fmt).text).toBe(src);
+	});
+
+	test("a document created from blank source is not key-sorted by later edits", () => {
+		let doc = parse("");
+		const sorted = { ...fmt, jsonSortKeysOnFormat: true };
+		let r = jsonAdapter.applyOperation(doc, { type: "set-value", path: root(), value: {} });
+		doc = parse(jsonAdapter.serialize(r.document, sorted).text);
+		r = jsonAdapter.applyOperation(doc, { type: "insert-child", parentPath: root(), position: "child-end", key: "z", value: 1 });
+		doc = parse(jsonAdapter.serialize(r.document, sorted).text);
+		r = jsonAdapter.applyOperation(doc, { type: "insert-child", parentPath: root(), position: "child-end", key: "a", value: 2 });
+		expect(jsonAdapter.serialize(r.document, sorted).text).toBe('{\n  "z": 1,\n  "a": 2\n}');
+		// And when the edited document itself is generated, sorting is still off.
+		const gen = jsonAdapter.applyOperation(parse(""), { type: "set-value", path: root(), value: { z: 1, a: 2 } });
+		expect(jsonAdapter.serialize(gen.document, sorted).text).toBe('{\n  "z": 1,\n  "a": 2\n}');
+	});
+
+	test("a compact one-line file with a trailing newline stays compact", () => {
+		expect(edit('{"a":1}\n', { type: "set-value", path: key("a"), value: [1, 2] })).toBe('{"a":[1,2]}\n');
+	});
+
+	test("trailing newline uses the file's line ending", () => {
+		const doc = parse('{\r\n  "a": 1\r\n}');
+		const r = jsonAdapter.applyOperation(doc, { type: "set-value", path: key("a"), value: 2 });
+		expect(jsonAdapter.serialize(r.document, { ...fmt, jsonTrailingNewline: true }).text).toBe('{\r\n  "a": 2\r\n}\r\n');
+	});
+
 	test("duplicate keys remain source-only", () => {
 		expect(jsonAdapter.parse('{"a":1,"a":2}').document?.treeSupported).toBe(false);
 	});

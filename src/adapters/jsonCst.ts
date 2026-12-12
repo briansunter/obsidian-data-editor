@@ -350,6 +350,11 @@ function wsBefore(source: string, offset: number): string {
 	return source.slice(i, offset);
 }
 
+/** Whether the document's value spans several lines (a trailing newline alone doesn't count). */
+export function isMultilineDocument(cst: JsonCst): boolean {
+	return cst.root !== null && nodeText(cst, cst.root).includes("\n");
+}
+
 /** Line ending used by the document (CRLF files stay CRLF). */
 export function eolOf(source: string): string {
 	return source.includes("\r\n") ? "\r\n" : "\n";
@@ -396,7 +401,7 @@ export function insertSlot(
 	if (n === 0) {
 		// A new document ("{}" created from an empty file) grows indented;
 		// a compact nested container stays compact.
-		const multiline = source.includes("\n") || container === cst.root;
+		const multiline = isMultilineDocument(cst) || container === cst.root;
 		const containerIndent = lineIndent(source, container.offset);
 		const memberIndent = containerIndent + indentUnit;
 		const eol = eolOf(source);
