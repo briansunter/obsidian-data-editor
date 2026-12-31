@@ -18,7 +18,9 @@ import {
 import {
 	convertScalarPreserving,
 	type DataOperation,
+	type PreservedConversion,
 	type StructuredValue,
+	type StructuredValueType,
 } from "../model/operations";
 import {
 	applyTextEdits,
@@ -531,6 +533,8 @@ export const jsonAdapter: DataDocumentAdapter = {
 			const state = getJsonState(document);
 			const { cst } = state;
 			let op = operation;
+			let lossiness: OperationResult["lossiness"];
+			let previousLiteral: string | undefined;
 			if (op.type === "convert-node") {
 				const current = assertExistingJsonPath(document.value, op.path, "Convert path");
 				// Same type: nothing to do, and the subtree's text is kept as is.
@@ -538,18 +542,27 @@ export const jsonAdapter: DataDocumentAdapter = {
 				if (classifyValue(current) === op.nextType) {
 					return { ok: true, document: { ...document, raw: { ...state, edited: true } }, diagnostics };
 				}
-			}
-			if (op.type === "convert-node") {
 				const node = findCstNode(cst, op.path);
-				// Number -> string keeps the literal's exact digits.
-				if (node?.type === "number" && op.nextType === "string") {
-					op = { type: "set-value", path: op.path, value: nodeText(cst, node) };
+				if (node?.type === "number") previousLiteral = nodeText(cst, node);
+				const converted = convertJsonValue(current, op.nextType, previousLiteral);
+				if (converted.lossy) {
+					const container = current !== null && typeof current === "object";
+					lossiness = {
+						level: "warn",
+						reason: container
+							? "This conversion removes all child values."
+							: "This conversion loses part or all of the original value.",
+					};
+					diagnostics.push(createDiagnostic({
+						severity: "warning",
+						source: "operation",
+						message: container ? "Conversion discarded child values" : "Conversion discarded scalar content",
+						path: op.path,
+					}));
 				}
+				op = { type: "set-value", path: op.path, value: converted.value };
 			}
-			const next = applyOperationToValue(document.value, op, diagnostics);
-			if (op.type === "convert-node") {
-				op = { type: "set-value", path: op.path, value: getAt(next, op.path) as StructuredValue };
-			}
+			const next = applyOperationToValue(document.value, op);
 			let source: string;
 			let generatedRoot = false;
 			if (!cst.root) {
@@ -576,6 +589,8 @@ export const jsonAdapter: DataDocumentAdapter = {
 				ok: true,
 				document: { format: "json", value: next, raw: nextState },
 				diagnostics,
+				lossiness,
+				previousLiteral,
 			};
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -590,7 +605,24 @@ export const jsonAdapter: DataDocumentAdapter = {
 	},
 };
 
-function applyOperationToValue(root: unknown, op: DataOperation, diagnostics: NodeDiagnostic[]): unknown {
+function convertJsonValue(
+	current: unknown, nextType: StructuredValueType, literal: string | undefined,
+): PreservedConversion {
+	if (literal !== undefined) {
+		// Keep exact digits for strings. For booleans, test the significand
+		// directly so nonzero values such as 1e-400 never round down to false.
+		if (nextType === "string") return { value: literal, lossy: false };
+		if (nextType === "boolean") {
+			return { value: /[1-9]/.test(literal.split(/[eE]/, 1)[0] ?? ""), lossy: literal !== "0" && literal !== "1" };
+		}
+	}
+	const converted = convertScalarPreserving(current, nextType);
+	if (Array.isArray(current)) return { ...converted, lossy: current.length > 0 };
+	if (current !== null && typeof current === "object") return { ...converted, lossy: Object.keys(current).length > 0 };
+	return converted;
+}
+
+function applyOperationToValue(root: unknown, op: Exclude<DataOperation, { type: "convert-node" }>): unknown {
 	switch (op.type) {
 		case "set-value":
 			assertFiniteJsonNumbers(op.value, "Set value");
@@ -723,35 +755,6 @@ function applyOperationToValue(root: unknown, op: DataOperation, diagnostics: No
 				return setAt(root, parentPath, rebuildJsonObject(entries));
 			}
 			throw new Error("Path/parent type mismatch");
-		}
-
-		case "convert-node": {
-			const current = assertExistingJsonPath(root, op.path, "Convert path");
-			const currentType = classifyValue(current);
-			if (currentType === op.nextType) return root;
-			const converted = convertScalarPreserving(current, op.nextType);
-			const isContainer = currentType === "object" || currentType === "array";
-			const containerSize =
-				current !== null && typeof current === "object"
-					? Array.isArray(current)
-						? current.length
-						: Object.keys(current).length
-					: 0;
-			// Empty containers carry no content: converting {} -> 0 is not lossy.
-			const lossy = isContainer ? containerSize > 0 : converted.lossy;
-			if (lossy) {
-				diagnostics.push(
-					createDiagnostic({
-						severity: "warning",
-						source: "operation",
-						message: isContainer
-							? "Conversion discarded child values"
-							: "Conversion discarded scalar content",
-						path: op.path,
-					}),
-				);
-			}
-			return setAt(root, op.path, converted.value);
 		}
 	}
 }

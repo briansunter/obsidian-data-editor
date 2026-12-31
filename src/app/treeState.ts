@@ -226,3 +226,12 @@ export function uniqueObjectKey(parent: Record<string, unknown>, base: string): 
 	while (Object.prototype.hasOwnProperty.call(parent, `${base}${suffix}`)) suffix += 1;
 	return `${base}${suffix}`;
 }
+
+/** Preserve expanded descendants across a key rename. Canonical keys escape slashes. */
+export function renameExpandedBranch(ids: Set<string>, previousId: string, nextId: string): Set<string> {
+	const next = new Set<string>();
+	for (const id of ids) {
+		next.add(id === previousId || id.startsWith(previousId + "/") ? nextId + id.slice(previousId.length) : id);
+	}
+	return next;
+}

@@ -160,7 +160,7 @@ export default function Toolbar(props: ToolbarProps) {
 						<Icon name="search" className="data-editor-search-icon" />
 						<input
 							type="search"
-							placeholder="Search keys, values, paths"
+							placeholder="Find key, value or path"
 							aria-label="Search keys, values, and paths"
 							value={searchQuery}
 							onChange={(e) => onSearchChange(e.target.value)}

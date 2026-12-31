@@ -1,4 +1,5 @@
 import {
+	memo,
 	useState,
 	type CSSProperties,
 	type MouseEvent as ReactMouseEvent,
@@ -8,11 +9,14 @@ import type { TreeNode } from "../model/tree";
 import type { StructuredValueType } from "../model/operations";
 import type { NodeDiagnostic } from "../model/diagnostics";
 import ScalarEditor from "./ScalarEditor";
+import KeyEditor from "./KeyEditor";
+import type { TreeActions } from "./TreePane";
+
+export type EditField = "value" | "key";
 
 interface TreeRowProps {
 	domId: string;
 	node: TreeNode;
-	getCurrentValue: () => unknown;
 	selected: boolean;
 	currentMatch: boolean;
 	expanded: boolean;
@@ -20,16 +24,10 @@ interface TreeRowProps {
 	matchValue: boolean;
 	diagnostics: NodeDiagnostic[];
 	showAnchors: boolean;
-	onSelect: () => void;
-	onToggleExpand: () => void;
-	onCommitValue: (next: unknown) => void;
-	onCommitKey: (nextKey: string) => void;
-	onAddChild: () => void;
-	onDelete: () => void;
-	onDuplicate: () => void;
-	onMoveUp: () => void;
-	onMoveDown: () => void;
-	onConvertType: (type: StructuredValueType) => void;
+	actions: TreeActions;
+	editing: EditField | null;
+	onStartEdit: (node: TreeNode, field: EditField) => void;
+	onFinishEdit: (returnFocus?: boolean) => void;
 }
 
 const CONVERT_TYPES: StructuredValueType[] = ["string", "number", "boolean", "null", "object", "array"];
@@ -50,11 +48,10 @@ function IconButton({ icon, title, onClick, variant }: IconButtonProps) {
 	);
 }
 
-export default function TreeRow(props: TreeRowProps) {
+function TreeRow(props: TreeRowProps) {
 	const {
 		domId,
 		node,
-		getCurrentValue,
 		selected,
 		currentMatch,
 		expanded,
@@ -62,21 +59,13 @@ export default function TreeRow(props: TreeRowProps) {
 		matchValue,
 		diagnostics,
 		showAnchors,
-		onSelect,
-		onToggleExpand,
-		onCommitValue,
-		onCommitKey,
-		onAddChild,
-		onDelete,
-		onDuplicate,
-		onMoveUp,
-		onMoveDown,
-		onConvertType,
+		actions,
+		editing,
+		onStartEdit,
+		onFinishEdit,
 	} = props;
 
-	const [editingValue, setEditingValue] = useState(false);
-	const [editingKey, setEditingKey] = useState(false);
-	const [keyDraft, setKeyDraft] = useState(node.key ?? "");
+	const [hovered, setHovered] = useState(false);
 
 	const indent = `min(${node.depth * 16 + 4}px, 25%)`;
 	const editable = node.kind === "scalar";
@@ -119,7 +108,9 @@ export default function TreeRow(props: TreeRowProps) {
 			id={domId}
 			className={className}
 			style={rowStyle}
-			onClick={onSelect}
+			onClick={() => actions.onSelect(node)}
+			onMouseEnter={() => setHovered(true)}
+			onMouseLeave={() => setHovered(false)}
 			role="treeitem"
 			aria-level={node.depth + 1}
 			aria-selected={selected || undefined}
@@ -132,44 +123,24 @@ export default function TreeRow(props: TreeRowProps) {
 				expanded={expanded}
 				onToggle={(e) => {
 					e.stopPropagation();
-					onToggleExpand();
+					actions.onToggleExpand(node);
 				}}
 			/>
 
 			<span className="data-editor-key">
-				{editingKey && node.key !== null ? (
-					<input
-						className="data-editor-scalar-input"
-						aria-label={`Edit key ${node.key}`}
-						value={keyDraft}
-						autoFocus
-						onClick={(e) => e.stopPropagation()}
-						onChange={(e) => setKeyDraft(e.target.value)}
-						onBlur={() => {
-							setEditingKey(false);
-							if (keyDraft !== node.key) onCommitKey(keyDraft);
-						}}
-						onKeyDown={(e) => {
-							e.stopPropagation();
-							if ((e.nativeEvent as unknown as { isComposing?: boolean }).isComposing) return;
-							if (e.key === "Enter") {
-								e.preventDefault();
-								setEditingKey(false);
-								if (keyDraft !== node.key) onCommitKey(keyDraft);
-							}
-							if (e.key === "Escape") {
-								setEditingKey(false);
-								setKeyDraft(node.key ?? "");
-							}
-						}}
+				{editing === "key" && node.key !== null ? (
+					<KeyEditor
+						name={node.key}
+						onFinish={onFinishEdit}
+						onCommit={(draft) => actions.onCommitKey(node, draft)}
 					/>
 				) : node.key !== null ? (
 					<span
+						title={node.key}
 						className={matchKey ? "data-editor-match" : undefined}
 						onDoubleClick={(e) => {
 							e.stopPropagation();
-							setKeyDraft(node.key ?? "");
-							setEditingKey(true);
+							onStartEdit(node, "key");
 						}}
 					>
 						{node.key || '""'}
@@ -188,7 +159,12 @@ export default function TreeRow(props: TreeRowProps) {
 				tabIndex={selected ? 0 : -1}
 				value={node.valueType}
 				onClick={(event) => event.stopPropagation()}
-				onChange={(event) => onConvertType(event.target.value as StructuredValueType)}
+				onChange={(event) => {
+					const nextType = event.currentTarget.value as StructuredValueType;
+					// A pending, cancelled or refused conversion must keep the prior type.
+					event.currentTarget.value = node.valueType;
+					actions.onConvertType(node, nextType);
+				}}
 			>
 				{CONVERT_TYPES.map((type) => <option key={type} value={type}>{type}</option>)}
 			</select>
@@ -230,26 +206,27 @@ export default function TreeRow(props: TreeRowProps) {
 			)}
 
 			<span className={`data-editor-value${isScalarValueType ? ` data-editor-value-${node.valueType}` : ""}`}>
-				{editingValue && editable ? (
+				{editing === "value" && editable ? (
 					<ScalarEditor
 						valueType={node.valueType}
-						value={getCurrentValue()}
+						value={actions.getValueAt(node)}
 						initialText={
 							node.valueType === "number" && node.path.format === "json" ? node.valuePreview : undefined
 						}
-						onCommit={(next) => {
-							setEditingValue(false);
-							onCommitValue(next);
+						onCommit={(next, returnFocus) => {
+							onFinishEdit(returnFocus);
+							actions.onCommitValue(node, next);
 						}}
-						onCancel={() => setEditingValue(false)}
+						onCancel={onFinishEdit}
 					/>
 				) : (
 					<span
+						title={node.valuePreview}
 						className={matchValue ? "data-editor-match" : undefined}
 						onDoubleClick={(e) => {
 							if (!editable) return;
 							e.stopPropagation();
-							setEditingValue(true);
+							onStartEdit(node, "value");
 						}}
 					>
 						{node.valuePreview}
@@ -257,38 +234,35 @@ export default function TreeRow(props: TreeRowProps) {
 				)}
 			</span>
 
-			<span
-				className="data-editor-row-actions"
-				onClick={(e) => e.stopPropagation()}
-			>
-				{node.expandable && (
-					<IconButton icon="plus" title="Add child" onClick={onAddChild} />
-				)}
-				{node.key !== null && (
-					<IconButton
-						icon="pencil"
-						title="Edit key"
-						onClick={() => {
-							setKeyDraft(node.key ?? "");
-							setEditingKey(true);
-						}}
-					/>
-				)}
-				{editable && (
-					<IconButton icon="pencil-line" title="Edit value" onClick={() => setEditingValue(true)} />
-				)}
-				{node.depth > 0 && (
-					<>
-						<IconButton icon="copy" title="Duplicate" onClick={onDuplicate} />
-						<IconButton icon="arrow-up" title="Move up" onClick={onMoveUp} />
-						<IconButton icon="arrow-down" title="Move down" onClick={onMoveDown} />
-						<IconButton icon="trash-2" title="Delete" variant="danger" onClick={onDelete} />
-					</>
-				)}
-			</span>
+			{(selected || hovered) && (
+				<span
+					className="data-editor-row-actions"
+					onClick={(e) => e.stopPropagation()}
+				>
+					{node.expandable && (
+						<IconButton icon="plus" title="Add child" onClick={() => actions.onAddChild(node)} />
+					)}
+					{node.key !== null && (
+						<IconButton icon="pencil" title="Edit key" onClick={() => onStartEdit(node, "key")} />
+					)}
+					{editable && (
+						<IconButton icon="pencil-line" title="Edit value" onClick={() => onStartEdit(node, "value")} />
+					)}
+					{node.depth > 0 && (
+						<>
+							<IconButton icon="copy" title="Duplicate" onClick={() => actions.onDuplicate(node)} />
+							<IconButton icon="arrow-up" title="Move up" onClick={() => actions.onMoveUp(node)} />
+							<IconButton icon="arrow-down" title="Move down" onClick={() => actions.onMoveDown(node)} />
+							<IconButton icon="trash-2" title="Delete" variant="danger" onClick={() => actions.onDelete(node)} />
+						</>
+					)}
+				</span>
+			)}
 		</div>
 	);
 }
+
+export default memo(TreeRow);
 
 interface DisclosureButtonProps {
 	expandable: boolean;

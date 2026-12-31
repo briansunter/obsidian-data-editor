@@ -73,24 +73,27 @@ export function convertScalarPreserving(value: unknown, nextType: StructuredValu
 		}
 		return { value: v, lossy: false };
 	}
-	if (current === "number" && nextType === "string") return { value: String(value), lossy: false };
+	if (current === "number" && nextType === "string") return { value: Object.is(value, -0) ? "-0" : String(value), lossy: false };
 	if (current === "boolean" && nextType === "string") return { value: String(value), lossy: false };
 	if (current === "boolean" && nextType === "number") return { value: (value as boolean) ? 1 : 0, lossy: false };
-	if (current === "number" && nextType === "boolean") return { value: (value as number) !== 0, lossy: false };
+	if (current === "number" && nextType === "boolean") {
+		return { value: value !== 0, lossy: !Object.is(value, 0) && value !== 1 };
+	}
 	if (current === "string" && nextType === "number") {
 		try {
-			return { value: parseLosslessNumber(value as string), lossy: false };
+			const number = parseLosslessNumber(value as string);
+			return { value: number, lossy: value !== (Object.is(number, -0) ? "-0" : String(number)) };
 		} catch {
 			throw new Error(`Cannot convert ${JSON.stringify(value)} to a number without data loss`);
 		}
 	}
 	if (current === "string" && nextType === "boolean") {
 		const s = String(value).trim().toLowerCase();
-		if (s === "true") return { value: true, lossy: false };
-		if (s === "false") return { value: false, lossy: false };
+		if (s === "true") return { value: true, lossy: value !== s };
+		if (s === "false") return { value: false, lossy: value !== s };
 		throw new Error(`Cannot convert ${JSON.stringify(value)} to a boolean without data loss`);
 	}
-	if (current === "null" && (nextType === "string" || nextType === "number" || nextType === "boolean" || nextType === "null")) {
+	if (current === "null") {
 		return { value: emptyValueForType(nextType), lossy: false };
 	}
 	return { value: emptyValueForType(nextType), lossy: true };

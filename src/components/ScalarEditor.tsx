@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent, type Ref } from "react";
+import { useLayoutEffect, useId, useRef, useState, type KeyboardEvent, type Ref } from "react";
 import type { ValueType } from "../model/tree";
 import { parseLosslessNumber } from "../model/numericFidelity";
 
@@ -7,8 +7,8 @@ interface ScalarEditorProps {
 	value: unknown;
 	/** Exact source spelling to edit instead of the decoded value (JSON numbers). */
 	initialText?: string;
-	onCommit: (next: unknown) => void;
-	onCancel: () => void;
+	onCommit: (next: unknown, returnFocus: boolean) => void;
+	onCancel: (returnFocus: boolean) => void;
 }
 
 export default function ScalarEditor({ valueType, value, initialText, onCommit, onCancel }: ScalarEditorProps) {
@@ -17,18 +17,22 @@ export default function ScalarEditor({ valueType, value, initialText, onCommit, 
 	const [error, setError] = useState<string | null>(null);
 	const composingRef = useRef(false);
 	const errorId = useId();
+	const finished = useRef(false);
 
-	useEffect(() => {
+	useLayoutEffect(() => {
 		const el = inputRef.current;
 		if (!el) return;
 		el.focus();
 		if (el instanceof HTMLInputElement) el.select();
 	}, []);
 
-	function commit() {
-		// An untouched literal (e.g. 9007199254740993 or 1e400) is kept as written.
+	function commit(returnFocus: boolean) {
+		// Unmounting after Enter or Escape can itself fire blur.
+		if (finished.current) return;
+		// Keep untouched literals intact, including values outside JS number precision.
 		if (initialText !== undefined && draft === initialText) {
-			onCancel();
+			finished.current = true;
+			onCancel(returnFocus);
 			return;
 		}
 		let next: unknown = draft;
@@ -44,9 +48,10 @@ export default function ScalarEditor({ valueType, value, initialText, onCommit, 
 		} else if (valueType === "null") {
 			next = inferScalarFromInput(draft);
 		}
+		finished.current = true;
 		// Visiting an existing value must preserve its original source spelling.
-		if (Object.is(next, value)) onCancel();
-		else onCommit(next);
+		if (initialText === undefined && Object.is(next, value)) onCancel(returnFocus);
+		else onCommit(next, returnFocus);
 	}
 
 	function handleKeyDown(e: KeyboardEvent) {
@@ -54,10 +59,11 @@ export default function ScalarEditor({ valueType, value, initialText, onCommit, 
 		if (composingRef.current || e.nativeEvent.isComposing) return;
 		if (e.key === "Escape") {
 			e.preventDefault();
-			onCancel();
+			finished.current = true;
+			onCancel(true);
 		} else if (e.key === "Enter" && (e.currentTarget.tagName !== "TEXTAREA" || e.metaKey || e.ctrlKey)) {
 			e.preventDefault();
-			commit();
+			commit(true);
 		}
 	}
 
@@ -78,7 +84,7 @@ export default function ScalarEditor({ valueType, value, initialText, onCommit, 
 				value={draft}
 				onClick={(e) => e.stopPropagation()}
 				onChange={(e) => setDraft(e.target.value)}
-				onBlur={commit}
+				onBlur={() => commit(false)}
 				onKeyDown={handleKeyDown}
 				autoFocus
 			>
@@ -115,7 +121,7 @@ export default function ScalarEditor({ valueType, value, initialText, onCommit, 
 						setDraft(e.target.value);
 						setError(null);
 					}}
-					onBlur={commit}
+					onBlur={() => commit(false)}
 					onKeyDown={handleKeyDown}
 					{...compositionProps}
 				/>
@@ -144,7 +150,7 @@ export default function ScalarEditor({ valueType, value, initialText, onCommit, 
 					setDraft(e.target.value);
 					setError(null);
 				}}
-				onBlur={commit}
+				onBlur={() => commit(false)}
 				onKeyDown={handleKeyDown}
 				{...compositionProps}
 			/>

@@ -36,6 +36,8 @@ export interface OperationResult {
 	document: ParsedDocument;
 	diagnostics: NodeDiagnostic[];
 	reason?: string;
+	/** Original spelling when the decoded value cannot represent the source precisely. */
+	previousLiteral?: string;
 	lossiness?: { level: "warn" | "error"; reason: string };
 }
 

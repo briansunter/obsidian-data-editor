@@ -53,7 +53,9 @@ interface MountedApp {
 	unmount: () => Promise<void>;
 }
 
-async function mountApp(initialSource: string = INITIAL): Promise<MountedApp> {
+async function mountApp(
+	initialSource: string = INITIAL, format: "json" | "yaml" = "json", settings = testSettings(),
+): Promise<MountedApp> {
 	const AppC = App;
 	const createRoot = createRootRef.current;
 	if (!AppC || !createRoot) throw new Error("app not loaded");
@@ -67,9 +69,9 @@ async function mountApp(initialSource: string = INITIAL): Promise<MountedApp> {
 		root.render(
 			createElement(AppC, {
 				initialSource,
-				format: "json",
+				format,
 				filePath,
-				settings: testSettings(),
+				settings,
 				onSave: (text: string) => {
 					saved.push(text);
 					return Promise.resolve();
@@ -80,7 +82,7 @@ async function mountApp(initialSource: string = INITIAL): Promise<MountedApp> {
 			}),
 		);
 	await act(async () => {
-		render("history-test.json");
+		render(`history-test.${format}`);
 	});
 	return {
 		container,
@@ -166,11 +168,11 @@ function sourceText(container: ParentNode): string {
 }
 
 /** Commit a tree scalar edit through the row UI: open editor, type, Enter. */
-async function treeEditScalar(container: ParentNode, buttonIndex: number, text: string): Promise<void> {
-	const buttons = queryAll(container, 'button[title="Edit value"]');
-	const button = buttons[buttonIndex];
-	if (!button) throw new Error("no edit-value button");
-	await click(button);
+async function treeEditScalar(container: ParentNode, scalarIndex: number, text: string): Promise<void> {
+	const row = queryAll(container, ".data-editor-value-number")[scalarIndex];
+	if (!row) throw new Error("no numeric row");
+	await click(row);
+	await click(query(container, 'button[title="Edit value"]'));
 	const input = query(container, ".data-editor-scalar-input") as HTMLInputElement;
 	await act(async () => {
 		setFieldValue(input, text);
@@ -323,11 +325,14 @@ describe("single shared editing history through the DOM", () => {
 });
 
 describe("tree editing and navigation", () => {
-	test.each(['{"rate":1.00}', '{"rate":-0}'])("leaving an unchanged number preserves %s and its history", async (original) => {
+	test.each(['{"rate":1.00}', '{"rate":-0}', '{"rate":9007199254740993}', '{"rate":1e400}'])("leaving an unchanged number preserves %s and its history", async (original) => {
 		const app = await mountApp(original);
 		try {
+			await click(query(app.container, ".data-editor-value-number"));
 			await click(query(app.container, 'button[title="Edit value"]'));
-			await keydown(query(app.container, '[aria-label="Edit number value"]'), "Enter");
+			const input = query(app.container, '[aria-label="Edit number value"]') as HTMLInputElement;
+			expect(input.value).toBe(original.slice('{"rate":'.length, -1));
+			await keydown(input, "Enter");
 			expect(sourceText(app.container)).toBe(original);
 			expect(query(app.container, 'button[aria-label="Undo"]').hasAttribute("disabled")).toBe(true);
 			expect(query(app.container, 'button[aria-label="Save now"]').hasAttribute("disabled")).toBe(true);
@@ -460,6 +465,189 @@ describe("renaming the open file", () => {
 			await app.rename("renamed.json");
 			expect(sourceText(app.container)).toBe('{"a":5,"b":0}');
 			expect(query(app.container, 'button[aria-label="Undo"]').hasAttribute("disabled")).toBe(false);
+		} finally {
+			await app.unmount();
+		}
+	});
+});
+
+async function requestConversion(container: ParentNode, nextType: string) {
+	const field = query(container, '[aria-level="2"] select[aria-label="Convert type"]') as HTMLSelectElement;
+	await act(async () => {
+		field.value = nextType;
+		field.dispatchEvent(domEvent(new window.Event("change", { bubbles: true })));
+	});
+	return field;
+}
+
+describe("conversion previews", () => {
+	test.each(["9007199254740993", "1e400", "1e-400"])("previews exact JSON digits and splices only the converted %s", async (literal) => {
+		const original = `{"z":  ${literal}, "10": 1.20, "a": 9007199254740993}\n`;
+		const app = await mountApp(original);
+		try {
+			await requestConversion(app.container, "boolean");
+			expect(query(app.container, "dialog dd").textContent).toBe(literal);
+			await clickButtonByText(app.container, "Apply edit");
+			expect(sourceText(app.container)).toBe(original.replace(literal, "true"));
+			await click(query(app.container, 'button[aria-label="Undo"]'));
+			expect(sourceText(app.container)).toBe(original);
+		} finally {
+			await app.unmount();
+		}
+	});
+
+	test.each(["Cancel", "Escape", "Apply edit"])("%s returns keyboard focus to the tree", async (action) => {
+		const app = await mountApp('{"count":42,"next":99}');
+		try {
+			await requestConversion(app.container, "boolean");
+			const dialog = query(app.container, "dialog");
+			(query(dialog, "button") as HTMLButtonElement).focus();
+			if (action === "Escape") {
+				await act(async () => {
+					dialog.dispatchEvent(domEvent(new window.Event("cancel", { cancelable: true })));
+				});
+			} else {
+				await clickButtonByText(app.container, action);
+			}
+			expect(app.container.querySelector("dialog")).toBeNull();
+			const tree = query(app.container, '[role="tree"]');
+			expect(window.document.activeElement as unknown).toBe(tree);
+			await keydown(tree, "ArrowDown");
+			expect(query(tree, '[aria-selected="true"] .data-editor-key').textContent).toBe("next");
+			expect(JSON.parse(sourceText(app.container))).toEqual({ count: action === "Apply edit" ? true : 42, next: 99 });
+		} finally {
+			await app.unmount();
+		}
+	});
+
+	test("reviewing and cancelling a destructive conversion leaves source, history and auto-save untouched", async () => {
+		const initial = '{"a/b":{"x":1,"y":2}}';
+		const app = await mountApp(initial, "json", { ...DEFAULT_SETTINGS, autoSaveDelay: 100 });
+		try {
+			const field = await requestConversion(app.container, "array");
+			const dialog = query(app.container, "dialog");
+			expect(dialog.textContent).toContain("/a~1b");
+			expect(dialog.textContent).toContain("Object · 2 properties");
+			expect(dialog.textContent).toContain("[]");
+			expect(field.value).toBe("object");
+			expect(sourceText(app.container)).toBe(initial);
+			await clickButtonByText(app.container, "Cancel");
+			expect(query(app.container, 'button[aria-label="Undo"]').hasAttribute("disabled")).toBe(true);
+			await new Promise((resolve) => setTimeout(resolve, 125));
+			expect(app.saved).toEqual([]);
+			await requestConversion(app.container, "array");
+			await clickButtonByText(app.container, "Apply edit");
+			expect(JSON.parse(sourceText(app.container))).toEqual({ "a/b": [] });
+			await click(query(app.container, 'button[aria-label="Undo"]'));
+			expect(sourceText(app.container)).toBe(initial);
+			expect(query(app.container, 'button[aria-label="Undo"]').hasAttribute("disabled")).toBe(true);
+		} finally {
+			await app.unmount();
+		}
+	});
+
+	test("a new source revision or external reload discards the pending edit", async () => {
+		const app = await mountApp('{"count":42}');
+		try {
+			await requestConversion(app.container, "boolean");
+			const previous = query(app.container, ".mod-warning");
+			await typeSource(app.container, '{"count":100}');
+			expect(app.container.querySelector("dialog")).toBeNull();
+			await click(previous);
+			expect(sourceText(app.container)).toBe('{"count":100}');
+
+			await requestConversion(app.container, "boolean");
+			const second = query(app.container, ".mod-warning");
+			expect(await app.externalChange('{"count":100}')).toBe("adopted");
+			expect(await app.externalChange('{"count":101}')).toBe("adopted");
+			expect(app.container.querySelector("dialog")).toBeNull();
+			await click(second);
+			expect(sourceText(app.container)).toBe('{"count":101}');
+			expect(query(app.container, 'button[aria-label="Undo"]').hasAttribute("disabled")).toBe(true);
+		} finally {
+			await app.unmount();
+		}
+	});
+
+	test("an invalid inline draft cannot follow a shared path to another YAML document", async () => {
+		const source = "key: 42\n---\nkey: 99\n";
+		const app = await mountApp(source, "yaml");
+		try {
+			await treeEditScalar(app.container, 0, "bad");
+			expect(query(app.container, ".data-editor-scalar-error")).not.toBeNull();
+			await clickButtonByText(app.container, "Doc 2");
+			expect(app.container.querySelector(".data-editor-scalar-input")).toBeNull();
+			expect(query(app.container, ".data-editor-value-number").textContent).toBe("99");
+			expect(sourceText(app.container)).toBe(source);
+		} finally {
+			await app.unmount();
+		}
+	});
+
+	test("switching YAML documents dismisses the pending edit and preserves both documents", async () => {
+		const source = "key: 42\n---\nkey: 99\n";
+		const app = await mountApp(source, "yaml");
+		try {
+			await requestConversion(app.container, "boolean");
+			const previous = query(app.container, ".mod-warning");
+			expect(query(app.container, "dialog").textContent).toContain("Doc 1 · /key");
+			await clickButtonByText(app.container, "Doc 2");
+			expect(app.container.querySelector("dialog")).toBeNull();
+			await click(previous);
+			expect(sourceText(app.container)).toBe(source);
+
+			await requestConversion(app.container, "boolean");
+			expect(query(app.container, "dialog").textContent).toContain("Doc 2 · /key");
+			await clickButtonByText(app.container, "Apply edit");
+			expect(sourceText(app.container)).toBe("key: 42\n---\nkey: true\n");
+		} finally {
+			await app.unmount();
+		}
+	});
+});
+
+describe("following the active tree path", () => {
+	test("Enter edits a scalar, Escape cancels and F2 keeps a renamed branch expanded", async () => {
+		const app = await mountApp('{"settings":{"count":7}}');
+		try {
+			const tree = query(app.container, '[role="tree"]');
+			await keydown(tree, "End");
+			await keydown(tree, "Enter");
+			const amount = query(tree, '[aria-label="Edit number value"]') as HTMLInputElement;
+			await act(async () => { setFieldValue(amount, "9"); });
+			await keydown(amount, "Escape");
+			expect(window.document.activeElement as unknown).toBe(tree);
+			expect(sourceText(app.container)).toBe('{"settings":{"count":7}}');
+			await keydown(tree, "ArrowLeft");
+			await keydown(tree, "F2");
+			const name = query(tree, '[aria-label="Edit key settings"]') as HTMLInputElement;
+			await act(async () => { setFieldValue(name, "prefs"); });
+			await keydown(name, "Enter");
+			expect(query(tree, '[aria-selected="true"] .data-editor-key').textContent).toBe("prefs");
+			expect(query(tree, ".data-editor-value-number").textContent).toBe("7");
+			await click(query(app.container, '[aria-label="Add child"]'));
+			expect(query(tree, '[aria-selected="true"] .data-editor-key').textContent).toBe("key");
+			expect(JSON.parse(sourceText(app.container))).toEqual({ prefs: { count: 7, key: null } });
+		} finally {
+			await app.unmount();
+		}
+	});
+
+	test("breadcrumbs follow search, copy escaped pointers and navigate ancestors", async () => {
+		const app = await mountApp('{"a/b":{"~value":["needle"]}}');
+		try {
+			const search = query(app.container, 'input[type="search"]') as HTMLInputElement;
+			await act(async () => { setFieldValue(search, "needle"); });
+			const path = query(app.container, '[aria-label="Tree path"]');
+			await click(query(path, ".data-editor-copy-path"));
+			expect(await window.navigator.clipboard.readText()).toBe("/a~1b/~0value/0");
+			expect(path.textContent).toContain("Copied");
+			await click(query(path, 'button[title="a/b"]'));
+			expect(query(app.container, '[aria-selected="true"] .data-editor-key').textContent).toBe("a/b");
+			await clickButtonByText(app.container, "Source");
+			expect(app.container.querySelector('[role="tree"]')).toBeNull();
+			await clickButtonByText(app.container, "Tree");
+			expect(query(app.container, '[aria-selected="true"] .data-editor-key').textContent).toBe("a/b");
 		} finally {
 			await app.unmount();
 		}

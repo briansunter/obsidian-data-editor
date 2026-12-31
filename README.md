@@ -9,7 +9,7 @@ https://github.com/user-attachments/assets/ca6f671f-1703-4d2f-84b9-4cec60cafef0
 ## Try it
 
 1. Open a `.json`, `.yaml`, or `.yml` file in your vault.
-2. Expand an object or array and select a row. Double-click a scalar value to edit it.
+2. Expand an object or array and select a row. Double-click a scalar value or press **Enter** to edit it. Press **F2** to rename a key.
 3. Select **Split** to compare the tree and source. **Save now** writes the document immediately. Auto-save is enabled by default.
 
 Files and optional validation schemas stay in your vault. The plugin works offline.
@@ -38,11 +38,12 @@ The optional schema validator interprets the JSON schemas you configure in your 
 - Inline rename of object keys
 - Add property / add item (insert-before / insert-after exist at the adapter level but are not yet exposed in the UI)
 - Delete, duplicate, move up/down within a parent
-- Type conversion (string ↔ number ↔ boolean ↔ null ↔ object ↔ array) with a confirm prompt for lossy YAML changes
+- Convert between strings, numbers, booleans, null, objects, and arrays. Before a conversion discards data, review the path and the current and new values. Collections show an item or property count. **Cancel** leaves the source and undo history unchanged. YAML confirmation follows your settings.
 - Use the arrow keys to browse, expand, and collapse rows. **Home** and **End** jump to the first and last visible rows. Large trees also have **Previous rows** and **Next rows** controls.
-- Select a row to show its editing actions. Select its type to convert the value.
+- Select a row to show its editing actions. Select its type to convert the value. Adding a child selects the new row. Renaming a key keeps the branch expanded.
+- **Enter** edits a scalar or toggles a branch. **F2** renames a key. **Escape** cancels an inline edit. For multiline values, press **Ctrl+Enter** or **Cmd+Enter** to commit.
 - Search keys, values, and paths. **Enter** and **Shift+Enter** move between matches, and **Escape** clears the search.
-- Copy node path as JSON Pointer
+- The path above the tree follows the selection or search result. Select a parent in the path to jump back to it, or select **Copy path** to copy a JSON Pointer such as `/settings/items/0`. If the clipboard is unavailable, the path appears in a text field for manual copying.
 - Undo / redo across tree edits
 - Empty-document landing card with one-click "Object / Array / String / Number / true / false / null" root creation
 
@@ -56,6 +57,7 @@ The optional schema validator interprets the JSON schemas you configure in your 
 ### Source / split mode
 - CodeMirror 6 source editor with JSON / YAML syntax highlighting, bracket matching, fold gutters, and line numbers
 - Split mode shows the tree and source side by side, or stacks them when the Obsidian pane is narrow
+- Source mode skips tree rendering and tree search while you type. Returning to **Tree** or **Split** restores the selected path if it still exists.
 
 ### Validation
 - JSON Schema validation using the local Draft 7 interpreter

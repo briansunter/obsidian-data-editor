@@ -1,14 +1,18 @@
-import { useEffect, useId, useRef, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import type { TreeNode } from "../model/tree";
 import type { StructuredValueType } from "../model/operations";
 import type { NodeDiagnostic } from "../model/diagnostics";
 import { computeVisibleWindow, MAX_RENDERED_ROWS } from "../app/treeState";
-import TreeRow from "./TreeRow";
+import TreeRow, { type EditField } from "./TreeRow";
+import TreePath from "./TreePath";
 
 export { MAX_RENDERED_ROWS };
 export type { VisibleRowWindow } from "../app/treeState";
 
-interface TreePaneProps {
+const EMPTY_DIAGNOSTICS: NodeDiagnostic[] = [];
+
+interface TreePaneProps extends TreeActions {
+	treeRef?: RefObject<HTMLDivElement | null>;
 	rows: TreeNode[];
 	selectedId: string | null;
 	/** Explicit reveal target; falls back to match-then-selection. */
@@ -19,6 +23,9 @@ interface TreePaneProps {
 	currentMatchId: string | null;
 	diagnosticsByPathId: Map<string, NodeDiagnostic[]>;
 	showYamlAnchors: boolean;
+}
+
+export interface TreeActions {
 	getValueAt: (node: TreeNode) => unknown;
 	onSelect: (node: TreeNode) => void;
 	onToggleExpand: (node: TreeNode) => void;
@@ -59,11 +66,23 @@ export default function TreePane(props: TreePaneProps) {
 		onMoveDown,
 		onConvertType,
 	} = props;
-	const treeRef = useRef<HTMLDivElement | null>(null);
+	const localTree = useRef<HTMLDivElement | null>(null);
+	const treeRef = props.treeRef ?? localTree;
 	const treeInstanceId = useId().replace(/:/g, "");
+
+	const [edit, setEdit] = useState<{ id: string; field: EditField } | null>(null);
+	const returnFocus = useRef(false);
+	useLayoutEffect(() => {
+		if (!edit && returnFocus.current) {
+			returnFocus.current = false;
+			treeRef.current?.focus({ preventScroll: true });
+		}
+	}, [edit, treeRef]);
 
 	const anchorId = anchorIdProp ?? currentMatchId ?? selectedId;
 	const windowed = computeVisibleWindow(rows, anchorId);
+	const anchor = anchorId ? windowed.visible.find((row) => row.id === anchorId) : undefined;
+	const path = anchor?.path ?? rows[0]?.path;
 
 	useEffect(() => {
 		if (!anchorId) return;
@@ -71,13 +90,37 @@ export default function TreePane(props: TreePaneProps) {
 			treeItemDomId(treeInstanceId, anchorId),
 		);
 		target?.scrollIntoView({ block: "nearest" });
-	}, [anchorId, rows, selectedId, treeInstanceId, windowed.start]);
+	}, [anchorId, rows, selectedId, treeInstanceId, windowed.start, edit, treeRef]);
 
-	function selectRow(row: TreeNode | undefined) {
+	const selectRow = useCallback((row: TreeNode | undefined) => {
 		if (!row) return;
 		treeRef.current?.focus({ preventScroll: true });
 		onSelect(row);
-	}
+	}, [onSelect, treeRef]);
+
+	const startEdit = useCallback((node: TreeNode, field: EditField) => {
+		onSelect(node);
+		setEdit({ id: node.id, field });
+	}, [onSelect]);
+	const finishEdit = useCallback((focusTree = false) => {
+		returnFocus.current = focusTree;
+		setEdit(null);
+	}, []);
+
+	// Stable props let unchanged rows skip rendering when the selection moves.
+	const actions = useMemo<TreeActions>(() => ({
+		getValueAt, onSelect: selectRow, onCommitValue, onCommitKey,
+		onToggleExpand: (node) => {
+			treeRef.current?.focus({ preventScroll: true });
+			onToggleExpand(node);
+		},
+		onAddChild: (node) => {
+			treeRef.current?.focus({ preventScroll: true });
+			onAddChild(node);
+		},
+		onDelete, onDuplicate, onMoveUp, onMoveDown, onConvertType,
+	}), [getValueAt, selectRow, onToggleExpand, onCommitValue, onCommitKey,
+		onAddChild, onDelete, onDuplicate, onMoveUp, onMoveDown, onConvertType, treeRef]);
 
 	function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
 		if (event.target !== event.currentTarget || event.altKey || event.ctrlKey || event.metaKey) return;
@@ -101,7 +144,12 @@ export default function TreePane(props: TreePaneProps) {
 				break;
 			case "Enter":
 				if (row?.childCount) onToggleExpand(row);
+				else if (row?.kind === "scalar") startEdit(row, "value");
 				else return;
+				break;
+			case "F2":
+				if (!row || row.key === null) return;
+				startEdit(row, "key");
 				break;
 			default: return;
 		}
@@ -111,6 +159,7 @@ export default function TreePane(props: TreePaneProps) {
 
 	return (
 		<>
+			{path && <TreePath path={path} onNavigate={(id) => selectRow(rows.find((row) => row.id === id))} />}
 			{rows.length > MAX_RENDERED_ROWS && (
 				<div className="data-editor-row-budget">
 					<button type="button" disabled={windowed.start === 0} onClick={() => selectRow(rows[windowed.start - 1])}>
@@ -136,24 +185,17 @@ export default function TreePane(props: TreePaneProps) {
 						key={node.id}
 						domId={treeItemDomId(treeInstanceId, node.id)}
 						node={node}
-						getCurrentValue={() => getValueAt(node)}
 						selected={selectedId === node.id}
 						currentMatch={currentMatchId === node.id}
 						expanded={expandedIds.has(node.id)}
 						matchKey={keyMatchIds.has(node.id)}
 						matchValue={valueMatchIds.has(node.id)}
-						diagnostics={diagnosticsByPathId.get(node.id) ?? []}
+						diagnostics={diagnosticsByPathId.get(node.id) ?? EMPTY_DIAGNOSTICS}
 						showAnchors={showYamlAnchors}
-						onSelect={() => selectRow(node)}
-						onToggleExpand={() => onToggleExpand(node)}
-						onCommitValue={(v) => onCommitValue(node, v)}
-						onCommitKey={(k) => onCommitKey(node, k)}
-						onAddChild={() => onAddChild(node)}
-						onDelete={() => onDelete(node)}
-						onDuplicate={() => onDuplicate(node)}
-						onMoveUp={() => onMoveUp(node)}
-						onMoveDown={() => onMoveDown(node)}
-						onConvertType={(t) => onConvertType(node, t)}
+						actions={actions}
+						editing={edit?.id === node.id ? edit.field : null}
+						onStartEdit={startEdit}
+						onFinishEdit={finishEdit}
 					/>
 				))}
 			</div>

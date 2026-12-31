@@ -7,14 +7,15 @@ import { jsonAdapter } from "../adapters/jsonAdapter";
 import { yamlAdapter } from "../adapters/yamlAdapter";
 import type { DataDocumentAdapter, ParsedDocument, SerializeOptions } from "../adapters/DataDocumentAdapter";
 import {
+	pathAppend,
+	pathParent,
 	pathToCanonicalId,
-	pathToJsonPointer,
-	pathToDotPath,
 	ROOT_ID,
 } from "../model/path";
 import type { TreeNode } from "../model/tree";
 import type { DataOperation, StructuredValue, StructuredValueType } from "../model/operations";
 import Toolbar from "../components/Toolbar";
+import EditConfirmation from "../components/EditConfirmation";
 import TreePane from "../components/TreePane";
 import CodeMirrorSource from "../components/CodeMirrorSource";
 import DiagnosticsPanel from "../components/DiagnosticsPanel";
@@ -23,8 +24,10 @@ import PendingRootEditor from "../components/PendingRootEditor";
 import { useSchemaDiagnostics } from "./useSchemaDiagnostics";
 import type { NodeDiagnostic } from "../model/diagnostics";
 import {
+	createSourceParser,
 	prepareDocumentOperation,
 	prepareDocumentSerialization,
+	type PreparedDocumentOperation,
 } from "./documentOperations";
 import type {
 	CloseResult,
@@ -44,6 +47,7 @@ import {
 	resolveRevealAnchor,
 	shouldGroupSourceEdit,
 	uniqueObjectKey,
+	renameExpandedBranch,
 	type HistoryEditMeta,
 } from "./treeState";
 
@@ -67,6 +71,8 @@ function pickAdapter(format: DataFormat): DataDocumentAdapter | null {
 
 export const EXTERNAL_CHANGE_CONFLICT_MESSAGE =
 	"File changed outside Data Editor. Your unsaved edits are kept here and will not overwrite it. Copy them, then reopen the file.";
+
+type PreparedEdit = Extract<PreparedDocumentOperation, { ok: true }>;
 
 const MAX_UNDO_ENTRIES = 100;
 const MAX_UNDO_BYTES = 5 * 1024 * 1024;
@@ -170,11 +176,14 @@ export default function DataEditorApp({
 	const initializedExpanded = useRef(false);
 	const lastHistoryEditRef = useRef<HistoryEditMeta | null>(null);
 	const revisionRef = useRef(0);
-	const [lossyEdit, setLossyEdit] = useState<{ reason: string; operation: DataOperation; revision: number } | null>(null);
-	const confirmDialog = useRef<HTMLDialogElement>(null);
-	useEffect(() => {
-		if (lossyEdit) confirmDialog.current?.showModal();
-	}, [lossyEdit]);
+	const treeRef = useRef<HTMLDivElement | null>(null);
+	const [lossyEdit, setLossyEdit] = useState<{
+		reason: string;
+		prepared: PreparedEdit;
+		operation: DataOperation;
+		revision: number;
+		docIndex: number;
+	} | null>(null);
 	const sessionIdRef = useRef<string | null>(null);
 	if (sessionIdRef.current === null) sessionIdRef.current = makeSessionId();
 	const sourceRef = useRef(initialSource);
@@ -247,18 +256,22 @@ export default function DataEditorApp({
 		}
 	}, [initialSource, cancel, showRecoveryNotice]);
 
+	const parseSource = useMemo(() => adapter && createSourceParser(adapter), [adapter]);
 	const parseResult = useMemo(() => {
-		if (!adapter) return null;
-		const result = adapter.parse(source);
+		if (!adapter || !parseSource) return null;
+		const result = parseSource(source);
 		if (result.document && activeDocIndex !== 0) {
 			return { ...result, document: adapter.selectDocument(result.document, activeDocIndex) };
 		}
 		return result;
-	}, [adapter, source, activeDocIndex]);
+	}, [adapter, parseSource, source, activeDocIndex]);
 	const document: ParsedDocument | null = parseResult?.document ?? null;
 	const parseOk = parseResult?.ok ?? false;
 	const parseError = !parseResult?.ok ? parseResult?.diagnostics[0]?.message ?? null : null;
 	const canTree = adapter !== null && parseOk && document?.treeSupported !== false;
+	const visibleMode = canTree ? mode : "source";
+	const showTree = visibleMode !== "source";
+	const showSource = visibleMode !== "tree";
 	const dirty = source !== savedSource;
 	const canSave = parseOk || settings.allowSavingInvalidSource;
 	// Validity of the exact candidate text, evaluated after the close flush
@@ -347,12 +360,12 @@ export default function DataEditorApp({
 
 	useEffect(() => {
 		if (initializedExpanded.current) return;
-		if (!document || !canTree) return;
+		if (!document || !showTree) return;
 		initializedExpanded.current = true;
 		setExpandedIds(defaultExpandedIds(document.value, format, settings.defaultExpandDepth));
-	}, [document, canTree, format, settings.defaultExpandDepth]);
+	}, [document, showTree, format, settings.defaultExpandDepth]);
 
-	const search = useTreeSearch(adapter, canTree ? document : null, searchQuery);
+	const search = useTreeSearch(adapter, showTree ? document : null, searchQuery);
 
 	const revealSearchResults = useCallback(() => {
 		if (search.ancestors.size === 0) return;
@@ -371,23 +384,24 @@ export default function DataEditorApp({
 	useEffect(revealSearchResults, [revealSearchResults]);
 
 	useEffect(() => {
+		if (!showTree) return;
 		if (search.orderedIds.length === 0) {
 			if (searchIndex !== 0) setSearchIndex(0);
 			return;
 		}
 		if (searchIndex >= search.orderedIds.length) setSearchIndex(0);
-	}, [search.orderedIds, searchIndex]);
+	}, [search.orderedIds, searchIndex, showTree]);
 
 	const rows = useMemo<TreeNode[]>(
-		() => (adapter && document ? adapter.buildTree(document, expandedIds) : []),
-		[adapter, document, expandedIds],
+		() => (showTree && adapter && document ? adapter.buildTree(document, expandedIds) : []),
+		[adapter, document, expandedIds, showTree],
 	);
 
 	useEffect(() => {
-		if (selectedId !== null && !rows.some((row) => row.id === selectedId)) {
+		if (showTree && selectedId !== null && !rows.some((row) => row.id === selectedId)) {
 			setSelectedId(null);
 		}
-	}, [rows, selectedId]);
+	}, [rows, selectedId, showTree]);
 
 	const currentMatchId = search.orderedIds[searchIndex] ?? null;
 
@@ -396,34 +410,8 @@ export default function DataEditorApp({
 		[adapter, document],
 	);
 
-	const dispatch = useCallback(
-		(op: DataOperation, confirmed = false) => {
-			if (!adapter || !document) {
-				setLastError("Cannot edit: parse error");
-				return;
-			}
-			const prepared = prepareDocumentOperation({
-				adapter,
-				document,
-				operation: op,
-				// Tree edits preserve key order; alphabetical sorting applies
-				// only on explicit Format (see handleFormat).
-				serializeOptions: { ...serializeOptions, jsonSortKeysOnFormat: false },
-			});
-			if (!prepared.ok) {
-				setOperationDiagnostics(prepared.diagnostics);
-				setLastError(prepared.reason);
-				return;
-			}
-			if (prepared.lossiness?.level === "error") {
-				setOperationDiagnostics(prepared.diagnostics);
-				setLastError(prepared.lossiness.reason);
-				return;
-			}
-			if (prepared.lossiness && format === "yaml" && settings.yamlConfirmLossy && !confirmed) {
-				setLossyEdit({ reason: prepared.lossiness.reason, operation: op, revision: revisionRef.current });
-				return;
-			}
+	const commitPrepared = useCallback(
+		(prepared: PreparedEdit) => {
 			if (prepared.text === source) {
 				setOperationDiagnostics(prepared.diagnostics);
 				setLastError(null);
@@ -438,21 +426,59 @@ export default function DataEditorApp({
 			setLastError(null);
 			scheduleSave(prepared.text);
 		},
-		[adapter, document, format, serializeOptions, source, scheduleSave, settings.yamlConfirmLossy],
+		[source, scheduleSave],
+	);
+
+	const dispatch = useCallback(
+		(op: DataOperation): boolean => {
+			if (!adapter || !document) {
+				setLastError("Cannot edit: parse error");
+				return false;
+			}
+			const prepared = prepareDocumentOperation({
+				adapter,
+				document,
+				operation: op,
+				// Tree edits preserve key order; alphabetical sorting applies
+				// only on explicit Format (see handleFormat).
+				serializeOptions: { ...serializeOptions, jsonSortKeysOnFormat: false },
+			});
+			if (!prepared.ok) {
+				setOperationDiagnostics(prepared.diagnostics);
+				setLastError(prepared.reason);
+				return false;
+			}
+			if (prepared.lossiness?.level === "error") {
+				setOperationDiagnostics(prepared.diagnostics);
+				setLastError(prepared.lossiness.reason);
+				return false;
+			}
+			if (prepared.lossiness && (format === "json" || settings.yamlConfirmLossy)) {
+				setLossyEdit({
+					reason: prepared.lossiness.reason, prepared, operation: op,
+					revision: revisionRef.current, docIndex: activeDocIndex,
+				});
+				return false;
+			}
+			commitPrepared(prepared);
+			return true;
+		},
+		[adapter, document, format, serializeOptions, settings.yamlConfirmLossy, activeDocIndex, commitPrepared],
 	);
 
 	const scheduleIfSavable = useCallback(
 		(next: string) => {
-			if (!adapter) return;
-			const result = adapter.parse(next);
+			if (!parseSource) return;
+			const result = parseSource(next);
 			if (result.ok || settings.allowSavingInvalidSource) scheduleSave(next);
 			else cancel();
 		},
-		[adapter, cancel, scheduleSave, settings.allowSavingInvalidSource],
+		[parseSource, cancel, scheduleSave, settings.allowSavingInvalidSource],
 	);
 
 	const handleSourceChange = useCallback(
 		(next: string) => {
+			setLossyEdit(null);
 			// Keep one coherent linear history across tree + source edits so
 			// toolbar undo never silently drops an intervening source edit.
 			// Consecutive keystrokes within the grouping window form a single
@@ -546,7 +572,14 @@ export default function DataEditorApp({
 	);
 
 	const handleCommitKey = useCallback(
-		(node: TreeNode, nextKey: string) => dispatch({ type: "rename-key", path: node.path, nextKey }),
+		(node: TreeNode, nextKey: string) => {
+			const parent = pathParent(node.path);
+			if (!parent || !dispatch({ type: "rename-key", path: node.path, nextKey })) return;
+			const id = pathToCanonicalId(pathAppend(parent, { type: "key", key: nextKey }));
+			setExpandedIds((prev) => renameExpandedBranch(prev, node.id, id));
+			setNavOrigin("select");
+			setSelectedId(id);
+		},
 		[dispatch],
 	);
 
@@ -554,16 +587,17 @@ export default function DataEditorApp({
 		(node: TreeNode) => {
 			if (!adapter || !document) return;
 			const value = adapter.getValue(document, node.path);
-			if (Array.isArray(value)) {
-				dispatch({ type: "insert-child", parentPath: node.path, position: "child-end", value: null });
-				setExpandedIds((prev) => new Set(prev).add(node.id));
-				return;
-			}
-			if (value !== null && typeof value === "object") {
-				const key = uniqueObjectKey(value as Record<string, unknown>, "key");
-				dispatch({ type: "insert-child", parentPath: node.path, position: "child-end", key, value: null });
-				setExpandedIds((prev) => new Set(prev).add(node.id));
-			}
+			if (value === null || typeof value !== "object") return;
+			const child = Array.isArray(value)
+				? { type: "index" as const, index: value.length }
+				: { type: "key" as const, key: uniqueObjectKey(value as Record<string, unknown>, "key") };
+			if (!dispatch({
+				type: "insert-child", parentPath: node.path, position: "child-end",
+				key: child.type === "key" ? child.key : undefined, value: null,
+			})) return;
+			setExpandedIds((prev) => new Set(prev).add(node.id));
+			setNavOrigin("select");
+			setSelectedId(pathToCanonicalId(pathAppend(node.path, child)));
 		},
 		[adapter, document, dispatch],
 	);
@@ -588,12 +622,12 @@ export default function DataEditorApp({
 		[dispatch],
 	);
 
-
 	const handleConvertType = useCallback(
 		(node: TreeNode, type: StructuredValueType) => {
+			handleSelect(node);
 			dispatch({ type: "convert-node", path: node.path, nextType: type });
 		},
-		[dispatch],
+		[dispatch, handleSelect],
 	);
 
 	const navigateSearch = (direction: number) => {
@@ -633,16 +667,8 @@ export default function DataEditorApp({
 			setLastError(prepared.reason);
 			return;
 		}
-		if (prepared.text === source) return;
-		setUndoStack((prev) => pushBoundedUndo(prev, source));
-		lastHistoryEditRef.current = { kind: "structured", at: Date.now() };
-		setRedoStack([]);
-		revisionRef.current += 1;
-		setSource(prepared.text);
-		setOperationDiagnostics(prepared.diagnostics);
-		setLastError(null);
-		scheduleSave(prepared.text);
-	}, [adapter, document, serializeOptions, source, scheduleSave]);
+		commitPrepared(prepared);
+	}, [adapter, document, serializeOptions, commitPrepared]);
 
 	const documentCount = parseResult?.document?.documentCount ?? 1;
 	useEffect(() => {
@@ -726,22 +752,24 @@ export default function DataEditorApp({
 		setPendingRootType(null);
 	}, []);
 
-	const visibleMode = canTree ? mode : "source";
-	const showTree = visibleMode !== "source";
-	const showSource = visibleMode !== "tree";
-
 	return (
 		<div className="data-editor-container">
-			{lossyEdit && (
-				<dialog ref={confirmDialog} aria-label="Confirm YAML edit" onClose={() => setLossyEdit(null)}>
-					<h3>Apply this YAML edit?</h3>
-					<p>{lossyEdit.reason}</p>
-					<button onClick={() => confirmDialog.current?.close()}>Cancel</button>
-					<button className="mod-warning" onClick={() => {
-						confirmDialog.current?.close();
-						if (lossyEdit.revision === revisionRef.current) dispatch(lossyEdit.operation, true);
-					}}>Apply edit</button>
-				</dialog>
+			{lossyEdit && lossyEdit.revision === revisionRef.current && lossyEdit.docIndex === activeDocIndex && (
+				<EditConfirmation
+					focusTarget={treeRef}
+					operation={lossyEdit.operation}
+					reason={lossyEdit.reason}
+					preview={lossyEdit.prepared.preview}
+					documentNumber={documentCount > 1 ? lossyEdit.docIndex + 1 : undefined}
+					onCancel={() => setLossyEdit(null)}
+					onConfirm={() => {
+						setLossyEdit(null);
+						// Only apply the exact candidate the user reviewed.
+						if (lossyEdit.revision === revisionRef.current && lossyEdit.docIndex === activeDocIndex) {
+							commitPrepared(lossyEdit.prepared);
+						}
+					}}
+				/>
 			)}
 			{recoveryNotice && (
 				<div className="data-editor-recovery-banner" role="alert">
@@ -797,6 +825,7 @@ export default function DataEditorApp({
 				documentCount={documentCount}
 				activeDocIndex={activeDocIndex}
 				onActiveDocChange={(i) => {
+					setLossyEdit(null);
 					setActiveDocIndex(i);
 					setSearchIndex(0);
 					setExpandedIds(new Set([ROOT_ID]));
@@ -822,8 +851,10 @@ export default function DataEditorApp({
 			<div className={`data-editor-body data-editor-body-${visibleMode}`}>
 				{/* Keep the source editor mounted to preserve its selection and scroll position. */}
 				<div className="data-editor-tree-wrapper" hidden={!(showTree && !isEmptyDocument)}>
-					{canTree && !isEmptyDocument && (
+					{showTree && !isEmptyDocument && (
 						<TreePane
+							key={activeDocIndex}
+							treeRef={treeRef}
 							rows={rows}
 							selectedId={selectedId}
 							expandedIds={expandedIds}
@@ -909,19 +940,9 @@ export default function DataEditorApp({
 					{largeFile && ` · large file (${Math.round(largeFileBytes / 1024)}KB)`}
 				</span>
 				<span className="data-editor-status-meta">
-					{showTree && selectedId && <span className="data-editor-selected-path">{selectedIdToLabel(selectedId, rows)}</span>}
 					<span>{source.length.toLocaleString()} chars</span>
 				</span>
 			</div>
 		</div>
 	);
-}
-
-function selectedIdToLabel(id: string, rows: TreeNode[]): string {
-	const row = rows.find((r) => r.id === id);
-	if (!row) return "";
-	const pointer = pathToJsonPointer(row.path);
-	const dot = pathToDotPath(row.path);
-	if (pointer === "") return dot;
-	return pointer;
 }

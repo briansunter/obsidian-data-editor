@@ -1,10 +1,24 @@
 import type {
 	DataDocumentAdapter,
+	ParseResult,
 	ParsedDocument,
 	SerializeOptions,
 } from "../adapters/DataDocumentAdapter";
 import { createDiagnostic, type NodeDiagnostic } from "../model/diagnostics";
 import type { DataOperation } from "../model/operations";
+import { classifyValue, valuePreview } from "../model/tree";
+
+/**
+ * Share the exact same immutable parse between the synchronous auto-save
+ * check and the following render. Retain only one revision per open editor.
+ */
+export function createSourceParser(adapter: DataDocumentAdapter) {
+	let last: { text: string; result: ParseResult } | undefined;
+	return (text: string) => {
+		if (last?.text !== text) last = { text, result: adapter.parse(text) };
+		return last.result;
+	};
+}
 
 interface PrepareDocumentOperationOptions {
 	adapter: DataDocumentAdapter;
@@ -21,10 +35,26 @@ interface PrepareDocumentSerializationOptions {
 	lossiness?: { level: "warn" | "error"; reason: string };
 }
 
+export interface EditPreview {
+	before: string;
+	after: string;
+}
+
+// Keep previews bounded, including for nested collections and cyclic YAML aliases.
+function describeValue(value: unknown): string {
+	if (Array.isArray(value)) return value.length === 0 ? "[]" : `Array · ${value.length} item${value.length === 1 ? "" : "s"}`;
+	if (value !== null && typeof value === "object") {
+		const count = Object.keys(value).length;
+		return count === 0 ? "{}" : `Object · ${count} ${count === 1 ? "property" : "properties"}`;
+	}
+	return Object.is(value, -0) ? "-0" : valuePreview(value, classifyValue(value));
+}
+
 export type PreparedDocumentOperation =
 	| {
 			ok: true;
 			text: string;
+			preview?: EditPreview;
 			diagnostics: NodeDiagnostic[];
 			lossiness?: { level: "warn" | "error"; reason: string };
 	  }
@@ -53,13 +83,24 @@ export function prepareDocumentOperation({
 			diagnostics: applied.diagnostics,
 		};
 	}
-	return prepareDocumentSerialization({
+	const prepared = prepareDocumentSerialization({
 		adapter,
 		document: applied.document,
 		serializeOptions,
 		diagnostics: applied.diagnostics,
 		lossiness: applied.lossiness,
 	});
+	if (prepared.ok && prepared.lossiness && (operation.type === "convert-node" || operation.type === "set-value")) {
+		try {
+			prepared.preview = {
+				before: applied.previousLiteral ?? describeValue(adapter.getValue(document, operation.path)),
+				after: describeValue(adapter.getValue(applied.document, operation.path)),
+			};
+		} catch (error) {
+			return operationFailure(error, applied.diagnostics);
+		}
+	}
+	return prepared;
 }
 
 export function prepareDocumentSerialization({

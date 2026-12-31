@@ -83,6 +83,7 @@ Data Editor plugin styles
 }
 
 .data-editor-search-wrapper {
+	min-width: 0;
 	position: relative;
 	flex: 1;
 	display: flex;
@@ -108,6 +109,7 @@ Data Editor plugin styles
 
 .data-editor-toolbar-search input {
 	flex: 1;
+	min-width: 0;
 	width: 100%;
 	border: 1px solid var(--background-modifier-border);
 	border-radius: 6px;
@@ -145,7 +147,7 @@ Data Editor plugin styles
 	border: 1px solid var(--background-modifier-border);
 }
 
-.data-editor-mode-switch button {
+.data-editor-toolbar .data-editor-mode-switch button {
 	border: 0;
 	border-radius: 0;
 	background: var(--interactive-normal);
@@ -161,11 +163,11 @@ Data Editor plugin styles
 	background: var(--background-modifier-hover);
 }
 
-.data-editor-mode-switch button + button {
+.data-editor-toolbar .data-editor-mode-switch button + button {
 	border-left: 1px solid var(--background-modifier-border);
 }
 
-.data-editor-mode-switch button.is-active {
+.data-editor-toolbar .data-editor-mode-switch button.is-active {
 	background: var(--interactive-accent);
 	color: var(--text-on-accent);
 }
@@ -249,9 +251,7 @@ Data Editor plugin styles
 	display: flex;
 }
 
-/* Both panes stay mounted (so the source editor keeps its undo history
-   across mode switches) and are hidden via the `hidden` attribute.
-   Author `display` rules beat the UA `[hidden]` rule, so restate it. */
+/* Mode switches keep CodeMirror mounted. Override flex display when hidden. */
 .data-editor-tree-wrapper[hidden],
 .data-editor-source-wrapper[hidden] {
 	display: none;
@@ -380,6 +380,8 @@ Data Editor plugin styles
 
 .data-editor-tree-wrapper {
 	container: data-tree / inline-size;
+	display: flex;
+	flex-direction: column;
 	flex: 1;
 	min-height: 0;
 	overflow: auto;
@@ -387,6 +389,9 @@ Data Editor plugin styles
 }
 
 .data-editor-tree {
+	min-height: 0;
+	flex: 1;
+	overflow: auto;
 	display: flex;
 	flex-direction: column;
 	font-family: var(--font-monospace);
@@ -394,14 +399,81 @@ Data Editor plugin styles
 	padding: 4px 0;
 }
 
+/* Keep the active path visible while the rows scroll. */
+.data-editor-path {
+	display: flex;
+	flex: 0 0 auto;
+	align-items: center;
+	gap: 6px;
+	padding: 4px 8px;
+	min-height: 36px;
+	background: var(--background-primary);
+	border-bottom: 1px solid var(--background-modifier-border);
+	font-size: 12px;
+	color: var(--text-muted);
+}
+
+.data-editor-path button {
+	background: transparent;
+	box-shadow: none;
+	border: none;
+	padding: 3px 6px;
+	height: 26px;
+	font-size: inherit;
+	color: var(--text-muted);
+	border-radius: 4px;
+	cursor: pointer;
+}
+
+.data-editor-path button:hover,
+.data-editor-path button:focus-visible {
+	background: var(--background-modifier-hover);
+	color: var(--text-normal);
+}
+
+.data-editor-crumbs {
+	min-width: 0;
+	flex: 1;
+	display: flex;
+	overflow-x: auto;
+	align-items: center;
+	white-space: nowrap;
+	scrollbar-width: none;
+}
+
+.data-editor-crumbs > span { flex: 0 0 auto; }
+.data-editor-crumbs button {
+	display: inline-block;
+	max-width: 16em;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	vertical-align: middle;
+	font-family: var(--font-monospace);
+}
+.data-editor-crumbs > :last-child button { color: var(--text-accent); font-weight: 600; }
+.data-editor-crumbs > button { flex-shrink: 0; font-family: inherit; }
+
+.data-editor-copy-path {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	flex-shrink: 0;
+	white-space: nowrap;
+}
+.data-editor-copy-path span { display: inline-flex; }
+.data-editor-copy-path svg { width: 14px; height: 14px; }
+.data-editor-manual-copy { display: flex; align-items: center; gap: 6px; }
+.data-editor-manual-copy textarea { width: 10em; font-family: var(--font-monospace); resize: none; }
+
 /* ───────────────────────── Tree row ───────────────────────── */
 
 .data-editor-row {
+	flex: 0 0 auto;
 	display: flex;
 	align-items: center;
 	gap: 8px;
 	padding: 4px 10px 4px var(--data-editor-indent);
-	min-height: 28px;
+	min-height: 35px;
 	cursor: pointer;
 	border-bottom: 1px solid transparent;
 	position: relative;
@@ -483,9 +555,21 @@ Data Editor plugin styles
 	display: inline-flex;
 	align-items: center;
 	gap: 4px;
-	min-width: 60px;
+	min-width: min(84px, 24%);
+	max-width: 33%;
 	color: var(--text-normal);
 	font-weight: 500;
+}
+
+.data-editor-key > span {
+	overflow: hidden;
+	white-space: nowrap;
+	text-overflow: ellipsis;
+}
+
+.data-editor-key:has(input) {
+	flex: 1 1 180px;
+	max-width: 50%;
 }
 
 .data-editor-index {
@@ -524,10 +608,14 @@ Data Editor plugin styles
 
 .data-editor-row-meta {
 	display: inline-flex;
+	min-width: 0;
+	max-width: 24%;
 	gap: 4px;
 }
 
 .data-editor-badge {
+	overflow: hidden;
+	text-overflow: ellipsis;
 	font-size: 10px;
 	padding: 1px 6px;
 	border-radius: 3px;
@@ -824,19 +912,15 @@ Data Editor plugin styles
 }
 
 .data-editor-row-budget {
-	position: sticky;
-	top: 0;
-	z-index: 1;
+	flex: 0 0 auto;
 	justify-content: space-between;
 	font-size: var(--font-ui-small);
 	font-variant-numeric: tabular-nums;
 }
 
-.data-editor-row-budget + .data-editor-tree .data-editor-row { scroll-margin-top: 3em; }
 .data-editor-recovery-banner { border-inline-start: 3px solid var(--text-warning); }
 .data-editor-recovery-banner > span { flex: 1 1 18em; }
 .data-editor-scalar-error { display: block; white-space: normal; color: var(--text-error); }
-.data-editor-selected-path { overflow: hidden; text-overflow: ellipsis; }
 .data-editor-toolbar button span[aria-hidden],
 .data-editor-row button span[aria-hidden] { display: inline-flex; }
 
@@ -846,7 +930,9 @@ Data Editor plugin styles
 	.data-editor-row-actions { flex: 1 1 100%; flex-wrap: wrap; justify-content: flex-end; }
 	.data-editor-row:hover:not(.data-editor-row-selected):not(:focus-within) .data-editor-row-actions { display: none; }
 	.data-editor-key { min-width: 0; max-width: 38%; }
-	.data-editor-key > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+	.data-editor-row:has(.data-editor-scalar-input) .data-editor-value { flex-basis: 100%; }
+	.data-editor-key:has(input) { max-width: none; }
+	.data-editor-row:has(.data-editor-row-meta):not(:has(.data-editor-scalar-input)) .data-editor-value { flex-basis: 60px; }
 }
 
 /* ───────────────────────── Narrow layouts ───────────────────────── */
@@ -859,9 +945,9 @@ Data Editor plugin styles
 	}
 
 	.data-editor-toolbar-left { flex: 1 1 auto; }
-	.data-editor-toolbar-actions { gap: 2px; }
+	.data-editor-toolbar-actions { gap: 4px; flex: 1 0 auto; justify-content: space-between; }
 	.data-editor-toolbar-actions .data-editor-button-label { display: none; }
-	.data-editor-toolbar-actions button { min-width: 34px; padding-inline: 6px; }
+	.data-editor-toolbar-actions button { flex: 1 1 auto; justify-content: center; min-width: 34px; padding-inline: 6px; }
 
 	.data-editor-toolbar-left,
 	.data-editor-toolbar-status,
@@ -874,10 +960,6 @@ Data Editor plugin styles
 		flex: 1 0 100%;
 		min-width: 0;
 		max-width: none;
-	}
-
-	.data-editor-search-wrapper {
-		min-width: 0;
 	}
 
 	.data-editor-body-split {
@@ -902,6 +984,7 @@ Data Editor plugin styles
 		min-height: 40px;
 	}
 
+	.data-editor-path button { height: 32px; }
 	.data-editor-toolbar-search input,
 	.data-editor-scalar-input {
 		min-height: 40px;
@@ -928,3 +1011,34 @@ Data Editor plugin styles
 		justify-content: flex-start;
 	}
 }
+
+/* Confirm potentially destructive edits before they reach auto-save. */
+dialog.data-editor-confirm {
+	box-sizing: border-box;
+	width: min(420px, 90vw);
+	max-height: 90vh;
+	overflow: auto;
+	padding: 20px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 12px;
+	box-shadow: var(--shadow-l, 0 12px 48px rgba(0, 0, 0, 0.24));
+	background: var(--background-primary);
+	color: var(--text-normal);
+	font-size: var(--font-ui-medium, 14px);
+	overflow-wrap: anywhere;
+}
+
+.data-editor-confirm::backdrop { background: var(--background-modifier-cover, rgba(0, 0, 0, 0.36)); }
+.data-editor-confirm h3 { margin: 0 0 6px; }
+.data-editor-confirm-path { font-family: var(--font-monospace); color: var(--text-accent); }
+.data-editor-confirm dl {
+	display: grid;
+	grid-template-columns: auto minmax(0, 1fr);
+	gap: 10px 16px;
+	padding: 12px;
+	border-radius: 6px;
+	background: var(--background-secondary);
+}
+.data-editor-confirm dt { color: var(--text-muted); }
+.data-editor-confirm dd { margin: 0; font-family: var(--font-monospace); }
+.data-editor-confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }

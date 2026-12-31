@@ -5,6 +5,7 @@ import type {
 	ParsedDocument,
 } from "../src/adapters/DataDocumentAdapter";
 import {
+	createSourceParser,
 	prepareDocumentOperation,
 	prepareDocumentSerialization,
 } from "../src/app/documentOperations";
@@ -220,4 +221,19 @@ describe("prepareDocumentSerialization", () => {
 		if (result.ok) throw new Error("Expected failure");
 		expect(result.reason).toContain("Formatted text is invalid");
 	});
+});
+
+test("source validation and rendering share a parse only for the exact current text", () => {
+	const calls: string[] = [];
+	const parse = createSourceParser(adapterWith({
+		parse: (text) => {
+			calls.push(text);
+			return { ok: text !== "{", document: text !== "{" ? document : null, diagnostics: [] };
+		},
+	}));
+	expect(parse("{}")).toBe(parse("{}"));
+	expect(parse("{").ok).toBe(false);
+	expect(parse("{").ok).toBe(false);
+	expect(parse("{}").ok).toBe(true);
+	expect(calls).toEqual(["{}", "{", "{}"]);
 });
